@@ -1,6 +1,7 @@
 package extract
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -82,8 +83,11 @@ type vimeoVideo struct {
 	Duration    float64 `json:"duration"`
 	ReleaseTime string  `json:"release_time"`
 	ConfigURL   string  `json:"config_url"`
-	Link        string  `json:"link"`
-	URI         string  `json:"uri"`
+	// The API signs this player URL, so it keeps working even for
+	// domain-restricted videos that the bare config endpoint refuses.
+	PlayerEmbedURL string `json:"player_embed_url"`
+	Link           string `json:"link"`
+	URI            string `json:"uri"`
 	User        struct {
 		Name string `json:"name"`
 	} `json:"user"`
@@ -92,7 +96,7 @@ type vimeoVideo struct {
 	} `json:"pictures"`
 }
 
-const vimeoFields = "name,description,duration,release_time,config_url,link,uri,user.name,pictures.base_link"
+const vimeoFields = "name,description,duration,release_time,config_url,player_embed_url,link,uri,user.name,pictures.base_link"
 
 func extractVimeo(ctx context.Context, x *Context, u *url.URL) (*media.Media, error) {
 	if m := reVimeoShow.FindStringSubmatch(u.Path); m != nil {
@@ -111,6 +115,9 @@ func extractVimeo(ctx context.Context, x *Context, u *url.URL) (*media.Media, er
 	apiErr := vimeoAPI(ctx, x, "/videos/"+ref+"?fields="+vimeoFields, &v)
 	cfgURL := v.ConfigURL
 	if apiErr != nil || cfgURL == "" {
+		cfgURL = v.PlayerEmbedURL
+	}
+	if apiErr != nil || cfgURL == "" {
 		// The embed player's config works for public videos even when the API won't.
 		cfgURL = "https://player.vimeo.com/video/" + id + "/config"
 		if hash != "" {
@@ -124,8 +131,9 @@ func extractVimeo(ctx context.Context, x *Context, u *url.URL) (*media.Media, er
 			Owner    struct {
 				Name string `json:"name"`
 			} `json:"owner"`
-			Thumbs    map[string]string `json:"thumbs"`
-			LiveEvent *struct {
+			Thumbs        map[string]string `json:"thumbs"`
+			ThumbnailURL  string            `json:"thumbnail_url"`
+			LiveEvent     *struct {
 				Status string `json:"status"`
 			} `json:"live_event"`
 		} `json:"video"`
@@ -151,8 +159,15 @@ func extractVimeo(ctx context.Context, x *Context, u *url.URL) (*media.Media, er
 		} `json:"request"`
 	}
 	body, _, err := netx.Get(ctx, x.Client, cfgURL, map[string]string{"Referer": "https://vimeo.com/"}, 8<<20)
-	if err == nil && json.Unmarshal(body, &cfg) != nil {
-		err = fmt.Errorf("Vimeo refused this video (it may be private or password-protected)")
+	if err == nil {
+		// Player pages embed the config as `window.playerConfig = {...};`
+		// instead of serving it as plain JSON; the payload is the same.
+		if b := vimeoPlayerConfig(body); b != nil {
+			body = b
+		}
+		if json.Unmarshal(body, &cfg) != nil {
+			err = fmt.Errorf("Vimeo refused this video (it may be private or password-protected)")
+		}
 	}
 	if err != nil {
 		if apiErr != nil {
@@ -184,7 +199,7 @@ func extractVimeo(ctx context.Context, x *Context, u *url.URL) (*media.Media, er
 	if v.Pictures.BaseLink != "" {
 		md.Thumbnail = v.Pictures.BaseLink
 	} else {
-		md.Thumbnail = first(cfg.Video.Thumbs["1280"], cfg.Video.Thumbs["base"], cfg.Video.Thumbs["640"])
+		md.Thumbnail = first(cfg.Video.ThumbnailURL, cfg.Video.Thumbs["1280"], cfg.Video.Thumbs["base"], cfg.Video.Thumbs["640"])
 	}
 	for _, p := range f.Progressive {
 		if p.URL == "" {
@@ -217,6 +232,25 @@ func extractVimeo(ctx context.Context, x *Context, u *url.URL) (*media.Media, er
 			Auto: strings.Contains(t.Kind, "auto") || strings.Contains(strings.ToLower(t.Label), "auto")})
 	}
 	return md, nil
+}
+
+// vimeoPlayerConfig pulls the JSON config blob out of a player page's
+// `window.playerConfig = {...};` assignment. It returns nil when the body is
+// not a player page (e.g. a plain /config JSON response).
+func vimeoPlayerConfig(body []byte) []byte {
+	i := bytes.Index(body, []byte("window.playerConfig"))
+	if i < 0 {
+		return nil
+	}
+	j := bytes.IndexByte(body[i:], '{')
+	if j < 0 {
+		return nil
+	}
+	var raw json.RawMessage
+	if err := json.NewDecoder(bytes.NewReader(body[i+j:])).Decode(&raw); err != nil {
+		return nil
+	}
+	return raw
 }
 
 type vimeoCDNs struct {
