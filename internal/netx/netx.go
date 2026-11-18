@@ -4,6 +4,7 @@ package netx
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	utls "github.com/refraction-networking/utls"
 )
 
 // UserAgent is sent with every request; many sites refuse unknown clients.
@@ -28,11 +31,17 @@ type Options struct {
 }
 
 // NewClient returns a client with the proxy and cookie file applied.
+// Its TLS handshakes present a Chrome fingerprint: Cloudflare and other
+// bot filters block handshakes that plainly look like Go's.
 func NewClient(o Options) (*http.Client, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.MaxIdleConns = 128
 	tr.MaxIdleConnsPerHost = 32
 	tr.ResponseHeaderTimeout = 30 * time.Second
+	if o.Proxy == "" {
+		tr.DialTLSContext = chromeDialTLS
+		tr.ForceAttemptHTTP2 = false
+	}
 	if o.Proxy != "" {
 		pu, err := url.Parse(o.Proxy)
 		if err != nil || pu.Host == "" {
@@ -67,6 +76,41 @@ func (t uaTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 	}
 	return t.RoundTripper.RoundTrip(r)
+}
+
+// chromeDialTLS dials and handshakes as Chrome would, so firewall rules
+// that read the handshake let Downit's own downloads through.
+func chromeDialTLS(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	d := net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	conn, err := d.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	// HTTP/1.1 only: net/http speaks HTTP/1.1 on a connection of its own,
+	// so the negotiated protocol has to match. The preset's ALPN extension
+	// is rewritten before the hello is sent.
+	cfg := &utls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
+	uconn := utls.UClient(conn, cfg, utls.HelloChrome_Auto)
+	if err := uconn.BuildHandshakeState(); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	for _, ext := range uconn.Extensions {
+		if alpn, ok := ext.(*utls.ALPNExtension); ok {
+			alpn.AlpnProtocols = []string{"http/1.1"}
+		}
+	}
+	uconn.SetDeadline(time.Now().Add(15 * time.Second))
+	if err := uconn.HandshakeContext(ctx); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	uconn.SetDeadline(time.Time{})
+	return uconn, nil
 }
 
 // LoadCookies reads a Netscape cookie file (the format browser extensions

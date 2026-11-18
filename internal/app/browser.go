@@ -595,7 +595,16 @@ func (a *App) downloadFromBrowser(targetURL, title string, isStream bool) {
 			if opts.Quality == "best" {
 				opts.Quality = ""
 			}
-			it := a.startWithOptions(targetURL, opts, nil)
+			stream := isStream
+			var it *item
+			onDone := func(res core.Result) {
+				// The CDN turned our own requests away but serves the page's:
+				// download again from inside the page.
+				if stream && res.Err != nil && strings.Contains(res.Err.Error(), "403") && it != nil {
+					a.downloadThroughPage(it, targetURL)
+				}
+			}
+			it = a.startWithOptions(targetURL, opts, onDone)
 			if it != nil {
 				if title != "" {
 					it.title, it.titled = title, true
