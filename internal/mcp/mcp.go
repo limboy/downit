@@ -182,10 +182,12 @@ var tools = []map[string]any{
 	{"name": "download", "title": "Download",
 		"description": fmt.Sprintf("Download a link into the user's download folder (from Downit's settings). Playlists download up to %d items per call; pick some with items. Live streams are not recorded.", MaxItems),
 		"inputSchema": obj(map[string]any{
-			"url":     urlProp,
-			"audio":   map[string]any{"type": "boolean", "description": "Audio only"},
-			"quality": map[string]any{"type": "string", "enum": []string{"best", "2160", "1440", "1080", "720", "480", "360"}, "description": "Highest video quality"},
-			"items":   map[string]any{"type": "string", "description": "Playlist items, like 1,3,5-7"},
+			"url":       urlProp,
+			"audio":     map[string]any{"type": "boolean", "description": "Audio only"},
+			"quality":   map[string]any{"type": "string", "enum": []string{"best", "2160", "1440", "1080", "720", "480", "360"}, "description": "Highest video quality"},
+			"items":     map[string]any{"type": "string", "description": "Playlist items, like 1,3,5-7"},
+			"subtitles": map[string]any{"type": "string", "description": "Subtitle languages, like en,de, all, or auto"},
+			"subsOnly":  map[string]any{"type": "boolean", "description": "Download only subtitles without video or audio"},
 		}, "url"),
 		"annotations": map[string]any{"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true}},
 	{"name": "get_subtitles", "title": "Read subtitles",
@@ -215,6 +217,8 @@ type args struct {
 	Audio        bool   `json:"audio"`
 	Quality      string `json:"quality"`
 	Items        string `json:"items"`
+	Subtitles    string `json:"subtitles"`
+	SubsOnly     bool   `json:"subsOnly"`
 	Lang         string `json:"lang"`
 	Limit        int    `json:"limit"`
 	Subscription any    `json:"subscription"`
@@ -265,7 +269,7 @@ func call(ctx context.Context, name string, raw json.RawMessage) (string, error)
 		if err := needURL(); err != nil {
 			return "", err
 		}
-		r, col, err := runner(core.Options{Audio: a.Audio, Quality: a.Quality, Items: a.Items})
+		r, col, err := runner(core.Options{Audio: a.Audio, Quality: a.Quality, Items: a.Items, SubLangs: a.Subtitles, SubsOnly: a.SubsOnly})
 		if err != nil {
 			return "", err
 		}
@@ -318,15 +322,16 @@ func call(ctx context.Context, name string, raw json.RawMessage) (string, error)
 			}
 			return "", fmt.Errorf("no %s subtitles; there are: %s", lang, strings.Join(have, ", "))
 		}
-		body, _, err := netx.Get(ctx, r.Client, sub.URL, m.Headers, 16<<20)
+		body, err := core.FetchSubtitleBody(ctx, r.Client, sub, m.Headers)
 		if err != nil {
 			return "", err
 		}
+		vttBody, _ := core.ConvertSubtitle(body, sub.Ext, "vtt")
 		kind := "subtitles"
 		if sub.Auto {
 			kind = "automatic captions"
 		}
-		return fmt.Sprintf("%s (%s, %s)\n\n%s", m.Title, sub.Lang, kind, SubtitleText(string(body))), nil
+		return fmt.Sprintf("%s (%s, %s)\n\n%s", m.Title, sub.Lang, kind, SubtitleText(string(vttBody))), nil
 
 	case "list_downloads":
 		ds, err := store.Downloads()

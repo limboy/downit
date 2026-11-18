@@ -22,6 +22,7 @@ import (
 	"downit/internal/config"
 	"downit/internal/core"
 	"downit/internal/ff"
+	"downit/internal/media"
 	"downit/internal/netx"
 	"downit/internal/store"
 	dui "downit/internal/ui"
@@ -101,6 +102,14 @@ type App struct {
 	audioIdx int // 0 video, 1 audio
 	quality  string
 
+	subsOnly   bool
+	subLangs   string
+	subFiles   bool
+	peekURL    string
+	peekBusy   bool
+	peekSubs   []media.Subtitle
+	peekCancel context.CancelFunc
+
 	items       []*item // newest first
 	visible     []*item // filtered view of items
 	byTask      map[[2]int64]*item
@@ -114,12 +123,10 @@ type App struct {
 	clipOffer   string
 	lastClip    string
 	quitting    bool
-	filterMode  int // 0 all, 1 active, 2 done, 3 failed
-	filterQuery string
+	filterMode int // 0 all, 1 active, 2 done, 3 failed
 
-	focusLink   bool
-	focusSearch bool
-	focusAddr   bool
+	focusLink bool
+	focusAddr bool
 
 	errModal  *item
 	errOpen   bool
@@ -180,6 +187,7 @@ func Run(opts LaunchOptions) error {
 		settings:     s,
 		page:         page,
 		quality:      s.Quality,
+		subLangs:     s.Subs,
 		byTask:       map[[2]int64]*item{},
 		thumbs:       map[string]*ui.Bitmap{},
 		browserURL:   opts.BrowseURL,
@@ -336,9 +344,10 @@ func (a *App) openWindow() {
 		return
 	}
 	a.win = mygo.NewWindow(mygo.WindowOptions{
-		Title:     "Downit",
-		Width:     980,
-		Height:    640,
+		Title:         "Downit",
+		TitleBarStyle: mygo.TitleBarHiddenInset,
+		Width:         980,
+		Height:        640,
 		MinWidth:  700,
 		MinHeight: 440,
 		StateKey:  "main",
@@ -442,18 +451,93 @@ func links(text string) []string {
 	return out
 }
 
+// schedulePeek extracts subtitle tracks for a single pasted link in the background.
+func (a *App) schedulePeek(raw string) {
+	ls := links(raw)
+	if len(ls) != 1 {
+		if a.peekCancel != nil {
+			a.peekCancel()
+			a.peekCancel = nil
+		}
+		a.peekURL = ""
+		a.peekBusy = false
+		a.peekSubs = nil
+		return
+	}
+	u := ls[0]
+	if u == a.peekURL {
+		return
+	}
+	if a.peekCancel != nil {
+		a.peekCancel()
+		a.peekCancel = nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.peekURL = u
+	a.peekBusy = true
+	a.peekSubs = nil
+	a.peekCancel = cancel
+	s := *a.settings
+	go func() {
+		select {
+		case <-time.After(300 * time.Millisecond):
+		case <-ctx.Done():
+			return
+		}
+		_, _, _ = syncBrowserCookies()
+		r, err := core.New(&s, core.Options{Source: "app"}, &dui.Collector{})
+		var subs []media.Subtitle
+		if err == nil {
+			if m, err := r.Extract(ctx, u); err == nil && m != nil {
+				subs = m.Subtitles
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		a.update(func() {
+			if a.peekURL != u {
+				return
+			}
+			a.peekBusy = false
+			a.peekCancel = nil
+			a.peekSubs = subs
+		})
+	}()
+}
+
 // download starts every link in text with the options chosen above the list.
 func (a *App) download(text string) int {
 	ls := links(text)
 	for _, l := range ls {
-		a.start(l, a.audioIdx == 1, a.quality, nil)
+		opts := core.Options{
+			Audio:     a.audioIdx == 1,
+			SubsOnly:  a.subsOnly,
+			Quality:   a.quality,
+			SubLangs:  strings.TrimSpace(a.subLangs),
+			SubFormat: "srt",
+			SubFiles:  a.subFiles,
+			Source:    "app",
+		}
+		if opts.Quality == "best" {
+			opts.Quality = ""
+		}
+		a.startWithOptions(l, opts, nil)
 	}
 	return len(ls)
 }
 
 // start adds a row for a link and runs it.
 func (a *App) start(link string, audio bool, quality string, onDone func(core.Result)) *item {
-	opts := core.Options{Audio: audio, Quality: quality, Source: "app"}
+	opts := core.Options{
+		Audio:     audio,
+		SubsOnly:  a.subsOnly && !audio,
+		Quality:   quality,
+		SubLangs:  strings.TrimSpace(a.subLangs),
+		SubFormat: "srt",
+		SubFiles:  a.subFiles,
+		Source:    "app",
+	}
 	if quality == "best" {
 		opts.Quality = ""
 	}

@@ -22,6 +22,7 @@ var (
 	reAttr     = regexp.MustCompile(`(?is)([a-z][a-z0-9:_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))`)
 	reTitle    = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 	reVideoTag = regexp.MustCompile(`(?is)<(?:video|audio|source)\b[^>]*>`)
+	reTrackTag = regexp.MustCompile(`(?is)<track\b[^>]*>`)
 	reLDJSON   = regexp.MustCompile(`(?is)<script[^>]+application/ld\+json[^>]*>(.*?)</script>`)
 	reMediaURL = regexp.MustCompile(`(?i)(?:https?:)?//[^\s"'<>\\()]+?\.(?:m3u8|mp4|webm|m4a|mp3|mov)(?:\?[^\s"'<>\\()]*)?`)
 	reHeight   = regexp.MustCompile(`(?i)(?:^|[^0-9])(2160|1440|1080|720|540|480|360|240|144)p?(?:[^0-9]|$)`)
@@ -109,6 +110,30 @@ func Generic(ctx context.Context, x *Context, u *url.URL) (*media.Media, error) 
 			add(src)
 		}
 	}
+	for _, tag := range reTrackTag.FindAllString(text, -1) {
+		a := attrs(tag)
+		kind := strings.ToLower(a["kind"])
+		if kind != "" && kind != "subtitles" && kind != "captions" {
+			continue
+		}
+		src := first(a["src"], a["data-src"])
+		if src == "" {
+			continue
+		}
+		su := abs(page, src)
+		ext := "vtt"
+		if pu, err := url.Parse(su); err == nil {
+			if e := strings.ToLower(strings.TrimPrefix(path.Ext(pu.Path), ".")); e == "srt" || e == "vtt" || e == "ttml" {
+				ext = e
+			}
+		}
+		m.Subtitles = append(m.Subtitles, media.Subtitle{
+			Lang: first(a["srclang"], "und"),
+			Name: a["label"],
+			Ext:  ext,
+			URL:  su,
+		})
+	}
 	for _, block := range reLDJSON.FindAllStringSubmatch(text, -1) {
 		var v any
 		if json.Unmarshal([]byte(block[1]), &v) == nil {
@@ -141,11 +166,12 @@ func Generic(ctx context.Context, x *Context, u *url.URL) (*media.Media, error) 
 			continue
 		}
 		if strings.HasSuffix(strings.ToLower(cu.Path), ".m3u8") {
-			fs, live, err := HLSFormats(ctx, x.Client, c, headers)
+			fs, subs, live, err := HLSExtract(ctx, x.Client, c, headers)
 			if err != nil {
 				continue
 			}
 			m.Formats = append(m.Formats, fs...)
+			m.Subtitles = append(m.Subtitles, subs...)
 			m.IsLive = m.IsLive || live
 			continue
 		}
@@ -154,8 +180,9 @@ func Generic(ctx context.Context, x *Context, u *url.URL) (*media.Media, error) 
 			continue
 		}
 		if strings.Contains(ct, "mpegurl") {
-			if fs, live, err := HLSFormats(ctx, x.Client, c, headers); err == nil {
+			if fs, subs, live, err := HLSExtract(ctx, x.Client, c, headers); err == nil {
 				m.Formats = append(m.Formats, fs...)
+				m.Subtitles = append(m.Subtitles, subs...)
 				m.IsLive = m.IsLive || live
 			}
 			continue

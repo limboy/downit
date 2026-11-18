@@ -30,6 +30,8 @@ type inspectState struct {
 	to        string
 	section   string
 	subs      string
+	subsOnly  bool
+	subFiles  bool
 	sponsors  string
 
 	// Playlist selection
@@ -65,8 +67,13 @@ func (a *App) openInspect(rawURL string) {
 		quality:   a.quality,
 		formatSel: "auto",
 		to:        "auto",
-		subs:      a.settings.Subs,
+		subs:      a.subLangs,
+		subsOnly:  a.subsOnly,
+		subFiles:  a.subFiles,
 		sponsors:  a.settings.Sponsors,
+	}
+	if a.inspect.subs == "" {
+		a.inspect.subs = a.settings.Subs
 	}
 	if a.inspect.sponsors == "" {
 		a.inspect.sponsors = "keep"
@@ -292,8 +299,25 @@ func (a *App) inspectPlaylistBody(c *ui.Context, med *media.Media) {
 	})
 
 	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-		ui.Segmented(c.Key("insp-mode"), &a.inspect.audioIdx, "Video", "Audio").Label("Mode")
-		ui.Select(c.Key("insp-q"), &a.inspect.quality, qualities).Label("Quality").Width(96).Disabled(a.inspect.audioIdx == 1)
+		mediaLabel := "Video · " + qualityLabel(a.inspect.quality)
+		if a.inspect.audioIdx == 1 {
+			mediaLabel = "Audio"
+		}
+		ui.PopoverMenuButton(c.Key("insp-media"), mediaLabel, func(m *ui.Menu) {
+			m.Item("Video").Disabled(true)
+			for _, q := range qualities {
+				if m.Item(qualityLabel(q)).Radio(a.inspect.audioIdx == 0 && a.inspect.quality == q).Chosen() {
+					a.inspect.audioIdx = 0
+					a.inspect.quality = q
+				}
+			}
+			m.Separator()
+			m.Item("Audio").Disabled(true)
+			if m.Item("Audio only").Radio(a.inspect.audioIdx == 1).Chosen() {
+				a.inspect.audioIdx = 1
+			}
+		}).Disabled(a.inspect.subsOnly)
+		ui.Checkbox(c.Key("insp-subsonly"), &a.inspect.subsOnly, "Subtitles only (.srt)")
 		ui.Row(c).Grow(1)
 		if ui.Button(c.Key("insp-cancel2"), "Cancel").Clicked() {
 			a.closeInspect()
@@ -307,10 +331,14 @@ func (a *App) inspectPlaylistBody(c *ui.Context, med *media.Media) {
 				}
 			}
 			opts := core.Options{
-				Audio:   a.inspect.audioIdx == 1,
-				Quality: a.inspect.quality,
-				Items:   strings.Join(idxs, ","),
-				Source:  "app",
+				Audio:     a.inspect.audioIdx == 1,
+				SubsOnly:  a.inspect.subsOnly,
+				Quality:   a.inspect.quality,
+				Items:     strings.Join(idxs, ","),
+				SubLangs:  strings.TrimSpace(a.inspect.subs),
+				SubFormat: "srt",
+				SubFiles:  a.inspect.subFiles,
+				Source:    "app",
 			}
 			if opts.Quality == "best" {
 				opts.Quality = ""
@@ -327,49 +355,105 @@ func (a *App) inspectPlaylistBody(c *ui.Context, med *media.Media) {
 func (a *App) inspectSingleBody(c *ui.Context, med *media.Media) {
 	t := c.Theme()
 	ui.Form(c, func() {
-		ui.Field(c, "Format", func() {
-			ui.Select(c.Key("insp-fmt"), &a.inspect.formatSel, a.inspect.formatOpt).Grow(1)
-		})
-		specific := a.inspect.formatMap[a.inspect.formatSel] != ""
-		if !specific {
-			ui.Field(c, "Mode", func() {
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Segmented(c.Key("insp-mode"), &a.inspect.audioIdx, "Video", "Audio")
-					ui.Select(c.Key("insp-q"), &a.inspect.quality, qualities).Width(96).Disabled(a.inspect.audioIdx == 1)
+		if !a.inspect.subsOnly {
+			ui.Field(c, "Format", func() {
+				ui.Select(c.Key("insp-fmt"), &a.inspect.formatSel, a.inspect.formatOpt).Grow(1)
+			})
+			specific := a.inspect.formatMap[a.inspect.formatSel] != ""
+			if !specific {
+				ui.Field(c, "Quality", func() {
+					mediaLabel := "Video · " + qualityLabel(a.inspect.quality)
+					if a.inspect.audioIdx == 1 {
+						mediaLabel = "Audio"
+					}
+					ui.PopoverMenuButton(c.Key("insp-media"), mediaLabel, func(m *ui.Menu) {
+						m.Item("Video").Disabled(true)
+						for _, q := range qualities {
+							if m.Item(qualityLabel(q)).Radio(a.inspect.audioIdx == 0 && a.inspect.quality == q).Chosen() {
+								a.inspect.audioIdx = 0
+								a.inspect.quality = q
+							}
+						}
+						m.Separator()
+						m.Item("Audio").Disabled(true)
+						if m.Item("Audio only").Radio(a.inspect.audioIdx == 1).Chosen() {
+							a.inspect.audioIdx = 1
+						}
+					})
 				})
+			}
+			ui.Field(c, "Convert to", func() {
+				toOpts := []string{"auto", "mp4", "mkv", "mov", "webm", "m4a", "mp3", "opus", "flac", "wav"}
+				ui.Select(c.Key("insp-to"), &a.inspect.to, toOpts).Width(120)
 			})
+			if !med.IsLive {
+				ui.Field(c, "Section", func() {
+					ui.TextInput(c.Key("insp-sec"), &a.inspect.section).Placeholder("e.g. 0:30-1:45 or 1:00-")
+				})
+			}
 		}
-		ui.Field(c, "Convert to", func() {
-			toOpts := []string{"auto", "mp4", "mkv", "mov", "webm", "m4a", "mp3", "opus", "flac", "wav"}
-			ui.Select(c.Key("insp-to"), &a.inspect.to, toOpts).Width(120)
-		})
-		if !med.IsLive {
-			ui.Field(c, "Section", func() {
-				ui.TextInput(c.Key("insp-sec"), &a.inspect.section).Placeholder("e.g. 0:30-1:45 or 1:00-")
-			})
-		}
-		if len(med.Subtitles) > 0 {
-			ui.Field(c, "Subtitles", func() {
-				ui.Column(c).Gap(4).Children(func() {
-					ui.TextInput(c.Key("insp-subs"), &a.inspect.subs).Placeholder("e.g. en,de or all")
-					var langs []string
-					seen := map[string]bool{}
-					for _, s := range med.Subtitles {
-						if !s.Auto && !seen[s.Lang] {
-							seen[s.Lang] = true
-							langs = append(langs, s.Lang)
+		if len(med.Subtitles) > 0 || a.inspect.subsOnly {
+			ui.Field(c, "Subtitles (.srt)", func() {
+				ui.Column(c).Gap(6).Children(func() {
+					ui.TextInput(c.Key("insp-subs"), &a.inspect.subs).Placeholder("e.g. en,de, all, or auto")
+					tracks := uniqueSubTracks(med.Subtitles)
+					if len(tracks) > 0 {
+						var langs []string
+						for _, tr := range tracks {
+							l := tr.Lang
+							if tr.Auto {
+								l += " (auto)"
+							}
+							langs = append(langs, l)
 							if len(langs) >= 10 {
 								break
 							}
 						}
-					}
-					if len(langs) > 0 {
 						ui.Text(c, "Available: "+strings.Join(langs, ", ")).FontSize(11).TextColor(t.TextMuted).SingleLine()
+						ui.Row(c).Gap(4).Wrap().Children(func() {
+							max := len(tracks)
+							if max > 8 {
+								max = 8
+							}
+							for i := 0; i < max; i++ {
+								tr := tracks[i]
+								lbl := tr.Lang
+								if tr.Auto {
+									lbl += " (auto)"
+								}
+								if hasSubLang(a.inspect.subs, tr.Lang) {
+									if ui.PrimaryButton(c.Key(fmt.Sprintf("insp-sub-%d", i)), lbl).Clicked() {
+										a.inspect.subs = toggleSubLang(a.inspect.subs, tr.Lang)
+									}
+								} else {
+									if ui.Button(c.Key(fmt.Sprintf("insp-sub-%d", i)), lbl).Clicked() {
+										a.inspect.subs = toggleSubLang(a.inspect.subs, tr.Lang)
+									}
+								}
+							}
+							if hasSubLang(a.inspect.subs, "all") {
+								if ui.PrimaryButton(c.Key("insp-sub-all"), "all").Clicked() {
+									a.inspect.subs = toggleSubLang(a.inspect.subs, "all")
+								}
+							} else {
+								if ui.Button(c.Key("insp-sub-all"), "all").Clicked() {
+									a.inspect.subs = toggleSubLang(a.inspect.subs, "all")
+								}
+							}
+						})
+					} else if a.inspect.subsOnly {
+						ui.Text(c, "This link reported no subtitle tracks.").FontSize(11).TextColor(t.TextMuted)
 					}
+					ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
+						ui.Checkbox(c.Key("insp-subsonly"), &a.inspect.subsOnly, "Subtitles only (no video)")
+						if !a.inspect.subsOnly && a.inspect.audioIdx == 0 && a.settings.EmbedSubs {
+							ui.Checkbox(c.Key("insp-subfiles"), &a.inspect.subFiles, "Save beside video")
+						}
+					})
 				})
 			})
 		}
-		if med.Site == "YouTube" && !med.IsLive {
+		if !a.inspect.subsOnly && med.Site == "YouTube" && !med.IsLive {
 			ui.Field(c, "Sponsors", func() {
 				ui.Select(c.Key("insp-sp"), &a.inspect.sponsors, []string{"keep", "mark", "remove"}).Width(120)
 			})
@@ -382,6 +466,9 @@ func (a *App) inspectSingleBody(c *ui.Context, med *media.Media) {
 		}
 		if ui.PrimaryButton(c.Key("insp-dl"), "Download").Clicked() {
 			fid := a.inspect.formatMap[a.inspect.formatSel]
+			if a.inspect.subsOnly {
+				fid = ""
+			}
 			// If a video-only format is picked and audio tracks exist, pair best audio automatically if FFmpeg is present.
 			if fid != "" && a.ffPath != "" {
 				var picked *media.Format
@@ -401,12 +488,15 @@ func (a *App) inspectSingleBody(c *ui.Context, med *media.Media) {
 				}
 			}
 			opts := core.Options{
-				Audio:   a.inspect.audioIdx == 1,
-				Quality: a.inspect.quality,
-				Formats: fid,
-				Section: strings.TrimSpace(a.inspect.section),
-				SubLangs: strings.TrimSpace(a.inspect.subs),
-				Source:  "app",
+				Audio:     a.inspect.audioIdx == 1,
+				SubsOnly:  a.inspect.subsOnly,
+				Quality:   a.inspect.quality,
+				Formats:   fid,
+				Section:   strings.TrimSpace(a.inspect.section),
+				SubLangs:  strings.TrimSpace(a.inspect.subs),
+				SubFormat: "srt",
+				SubFiles:  a.inspect.subFiles,
+				Source:    "app",
 			}
 			if opts.Quality == "best" {
 				opts.Quality = ""
@@ -423,8 +513,64 @@ func (a *App) inspectSingleBody(c *ui.Context, med *media.Media) {
 			u := a.inspect.url
 			a.closeInspect()
 			a.link = ""
+			a.schedulePeek("")
 			a.startWithOptions(u, opts, nil)
 			a.page = "downloads"
 		}
 	})
+}
+
+func uniqueSubTracks(subs []media.Subtitle) []media.Subtitle {
+	var written, auto []media.Subtitle
+	seen := map[string]bool{}
+	for _, s := range subs {
+		if !s.Auto && !seen[strings.ToLower(s.Lang)] {
+			seen[strings.ToLower(s.Lang)] = true
+			written = append(written, s)
+		}
+	}
+	for _, s := range subs {
+		if s.Auto && !seen[strings.ToLower(s.Lang)] {
+			seen[strings.ToLower(s.Lang)] = true
+			auto = append(auto, s)
+		}
+	}
+	return append(written, auto...)
+}
+
+func hasSubLang(cur, lang string) bool {
+	want := strings.ToLower(strings.TrimSpace(lang))
+	for _, p := range strings.Split(cur, ",") {
+		if strings.ToLower(strings.TrimSpace(p)) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func toggleSubLang(cur, lang string) string {
+	lang = strings.TrimSpace(lang)
+	if strings.EqualFold(lang, "all") || strings.EqualFold(lang, "auto") {
+		if hasSubLang(cur, lang) {
+			return ""
+		}
+		return lang
+	}
+	var out []string
+	removed := false
+	for _, p := range strings.Split(cur, ",") {
+		p = strings.TrimSpace(p)
+		if p == "" || strings.EqualFold(p, "all") || strings.EqualFold(p, "auto") {
+			continue
+		}
+		if strings.EqualFold(p, lang) {
+			removed = true
+			continue
+		}
+		out = append(out, p)
+	}
+	if !removed {
+		out = append(out, lang)
+	}
+	return strings.Join(out, ",")
 }

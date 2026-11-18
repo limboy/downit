@@ -13,7 +13,7 @@ import (
 
 func pageTitle(c *ui.Context, title, subtitle string) {
 	t := c.Theme()
-	ui.Column(c).Gap(2).Padding(16, 20, 12, 20).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
+	ui.Column(c).Gap(2).Padding(16, 20, 12, 20).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).DragWindow().Children(func() {
 		ui.Text(c, title).FontSize(18).Bold()
 		if subtitle != "" {
 			ui.Text(c, subtitle).FontSize(12).TextColor(t.TextMuted)

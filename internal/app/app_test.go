@@ -152,6 +152,56 @@ func TestInspectModal(t *testing.T) {
 	}
 }
 
+func TestTopSelectsAndSubHelpers(t *testing.T) {
+	a := newTestApp(t)
+	a.link = "https://youtu.be/abc"
+	a.peekURL = "https://youtu.be/abc"
+	a.peekSubs = []media.Subtitle{
+		{Lang: "en", Ext: "vtt"},
+		{Lang: "de", Ext: "vtt"},
+		{Lang: "fr", Ext: "vtt", Auto: true},
+	}
+	tt := ui.NewTester(a.view, 980, 640)
+	if !tt.HasText("Video · Best") || !tt.HasText("Subtitles (3)") {
+		t.Fatalf("top selects missing: %q", tt.Texts())
+	}
+	// Open the universal Video/Audio select and pick Audio.
+	if err := tt.Click("Video · Best"); err != nil {
+		t.Fatalf("open media menu: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("Audio only (M4A)"); err != nil {
+		t.Fatalf("pick audio: %v", err)
+	}
+	tt.Frame()
+	if a.audioIdx != 1 || !tt.HasText("Audio (M4A)") {
+		t.Fatalf("expected Audio (M4A), got audioIdx=%d (%q)", a.audioIdx, tt.Texts())
+	}
+
+	// Open the Subtitles select and pick en.
+	if err := tt.Click("Subtitles (3)"); err != nil {
+		t.Fatalf("open subs menu: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("en"); err != nil {
+		t.Fatalf("pick en: %v", err)
+	}
+	tt.Frame()
+	if a.subLangs != "en" || !tt.HasText("Subtitles: en") {
+		t.Fatalf("expected Subtitles: en, got %q (%q)", a.subLangs, tt.Texts())
+	}
+
+	if got := toggleSubLang("en,de", "ja"); got != "en,de,ja" {
+		t.Errorf("toggleSubLang add: %q", got)
+	}
+	if got := toggleSubLang("en,de", "en"); got != "de" {
+		t.Errorf("toggleSubLang remove: %q", got)
+	}
+	if got := toggleSubLang("en", "all"); got != "all" {
+		t.Errorf("toggleSubLang all: %q", got)
+	}
+}
+
 func TestHelpers(t *testing.T) {
 	got := links("see https://youtu.be/abc, and\nhttps://vimeo.com/1 https://youtu.be/abc")
 	if len(got) != 2 || got[0] != "https://youtu.be/abc" || got[1] != "https://vimeo.com/1" {

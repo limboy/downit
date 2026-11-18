@@ -34,6 +34,9 @@ type Options struct {
 	Items          string
 	Section        string
 	SubLangs       string
+	SubsOnly       bool
+	SubFiles       bool
+	SubFormat      string
 	SponsorsRemove string
 	SponsorsMark   string
 	Name           string
@@ -77,6 +80,7 @@ type Runner struct {
 	sponsorMode string
 	sponsorCats []string
 	subLangs    []string
+	subFormat   string
 	sem         chan struct{}
 	seq         atomic.Int64
 	mu          sync.Mutex
@@ -168,6 +172,22 @@ func New(s *config.Settings, o Options, rep ui.Reporter) (*Runner, error) {
 		if l = strings.TrimSpace(l); l != "" {
 			r.subLangs = append(r.subLangs, l)
 		}
+	}
+	if o.SubsOnly && len(r.subLangs) == 0 {
+		r.subLangs = []string{"all"}
+	}
+	subFmt := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(o.SubFormat), "."))
+	if subFmt == "" {
+		subFmt = strings.ToLower(strings.TrimSpace(s.SubFormat))
+	}
+	if subFmt == "" {
+		subFmt = "vtt"
+	}
+	switch subFmt {
+	case "vtt", "srt":
+		r.subFormat = subFmt
+	default:
+		return nil, usagef("--sub-format %s: use vtt or srt", o.SubFormat)
 	}
 	if o.CookieFile != "" {
 		if _, err := os.Stat(o.CookieFile); err != nil {

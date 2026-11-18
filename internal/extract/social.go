@@ -117,8 +117,9 @@ var xSite = Site{
 		for i, va := range v.VideoInfo.Variants {
 			switch {
 			case strings.Contains(va.ContentType, "mpegurl"):
-				if fs, _, err := HLSFormats(ctx, x.Client, va.URL, nil); err == nil {
+				if fs, subs, _, err := HLSExtract(ctx, x.Client, va.URL, nil); err == nil {
 					m.Formats = append(m.Formats, fs...)
+					m.Subtitles = append(m.Subtitles, subs...)
 				}
 			case strings.HasPrefix(va.ContentType, "video/"):
 				f := media.Format{ID: fmt.Sprintf("http-%d", va.Bitrate/1000), Ext: "mp4", URL: va.URL, Protocol: "https", TBR: float64(va.Bitrate) / 1000, VCodec: "avc1", ACodec: "mp4a"}
@@ -297,6 +298,12 @@ func extractTikTok(ctx context.Context, x *Context, u *url.URL) (*media.Media, e
 							DataSize any      `json:"DataSize"`
 						} `json:"PlayAddr"`
 					} `json:"bitrateInfo"`
+					SubtitleInfos []struct {
+						LanguageCodeName string `json:"LanguageCodeName"`
+						URL              string `json:"Url"`
+						Format           string `json:"Format"`
+						Source           string `json:"Source"`
+					} `json:"subtitleInfos"`
 				} `json:"video"`
 				ImagePost any `json:"imagePost"`
 			} `json:"itemStruct"`
@@ -350,6 +357,23 @@ func extractTikTok(ctx context.Context, x *Context, u *url.URL) (*media.Media, e
 	}
 	if len(m.Formats) == 0 {
 		return nil, ErrNoMedia
+	}
+	subSeen := map[string]bool{}
+	for _, si := range it.Video.SubtitleInfos {
+		if si.URL == "" || si.LanguageCodeName == "" || subSeen[si.LanguageCodeName] {
+			continue
+		}
+		subSeen[si.LanguageCodeName] = true
+		ext := "vtt"
+		if strings.Contains(strings.ToLower(si.Format), "srt") {
+			ext = "srt"
+		}
+		m.Subtitles = append(m.Subtitles, media.Subtitle{
+			Lang: si.LanguageCodeName,
+			Ext:  ext,
+			URL:  si.URL,
+			Auto: strings.EqualFold(si.Source, "ASR") || strings.EqualFold(si.Source, "MT"),
+		})
 	}
 	return m, nil
 }
@@ -483,7 +507,7 @@ func twitchVOD(ctx context.Context, x *Context, id string) (*media.Media, error)
 	}
 	hlsURL := "https://usher.ttvnw.net/vod/" + id + ".m3u8?allow_source=true&allow_audio_only=true&playlist_include_framerate=true&player=twitchweb&sig=" +
 		url.QueryEscape(d.Token.Signature) + "&token=" + url.QueryEscape(d.Token.Value)
-	fs, live, err := HLSFormats(ctx, x.Client, hlsURL, nil)
+	fs, subs, live, err := HLSExtract(ctx, x.Client, hlsURL, nil)
 	if err != nil {
 		var se *netx.StatusError
 		if asStatusErr(err, &se) && se.Code == 403 {
@@ -494,7 +518,7 @@ func twitchVOD(ctx context.Context, x *Context, id string) (*media.Media, error)
 	v := d.Video
 	return &media.Media{ID: "v" + id, Site: "Twitch", Extractor: "twitch", Title: v.Title, Author: v.Owner.DisplayName, Description: v.Description,
 		Duration: v.LengthSeconds, Date: parseDate(v.CreatedAt), Thumbnail: v.Thumb, URL: "https://www.twitch.tv/videos/" + id,
-		Formats: twitchFormats(fs), IsLive: live}, nil
+		Formats: twitchFormats(fs), Subtitles: subs, IsLive: live}, nil
 }
 
 func twitchLive(ctx context.Context, x *Context, login string) (*media.Media, error) {

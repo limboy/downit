@@ -323,9 +323,10 @@ var dailymotionSite = Site{
 				if strings.Contains(s.Type, "mpegURL") {
 					// Its CDN turns away requests by header fingerprint; vary it.
 					for try := 0; try < 4; try++ {
-						fs, live, err := HLSFormats(ctx, x.Client, strings.Split(s.URL, "#")[0], bustHeaders(nil))
+						fs, subs, live, err := HLSExtract(ctx, x.Client, strings.Split(s.URL, "#")[0], bustHeaders(nil))
 						if err == nil {
 							m.Formats = append(m.Formats, fs...)
+							m.Subtitles = append(m.Subtitles, subs...)
 							m.IsLive = m.IsLive || live
 							break
 						}
@@ -496,11 +497,11 @@ var odyseeSite = Site{
 			return nil, fmt.Errorf("Odysee's CDN refused the stream (%v)", err)
 		}
 		if strings.Contains(ctype, "mpegurl") {
-			fs, _, err := HLSFormats(ctx, x.Client, streamURL, headers)
+			fs, subs, _, err := HLSExtract(ctx, x.Client, streamURL, headers)
 			if err != nil {
 				return nil, err
 			}
-			m.Formats = fs
+			m.Formats, m.Subtitles = fs, subs
 			return m, nil
 		}
 		f := media.Format{ID: "original", Ext: ext, URL: streamURL, Protocol: "https", Headers: headers, Size: size}

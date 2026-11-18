@@ -59,13 +59,13 @@ var kickSite = Site{
 			if v.Source == "" {
 				return nil, fmt.Errorf("this Kick broadcast has no recording")
 			}
-			fs, _, err := HLSFormats(ctx, x.Client, v.Source, nil)
+			fs, subs, _, err := HLSExtract(ctx, x.Client, v.Source, nil)
 			if err != nil {
 				return nil, err
 			}
 			return &media.Media{ID: id, Site: "Kick", Extractor: "kick", Title: first(v.Live.Title, "Kick broadcast"), Author: v.Live.Channel.User.Username,
 				Date: parseDate(first(v.Live.StartTime, v.CreatedAt)), Duration: v.Live.Duration / 1000, Thumbnail: first(v.Thumb, v.Live.Thumbnail),
-				URL: u.String(), Formats: fs}, nil
+				URL: u.String(), Formats: fs, Subtitles: subs}, nil
 
 		case reKickClip.MatchString(u.Path) || u.Query().Get("clip") != "":
 			id := u.Query().Get("clip")
@@ -94,11 +94,11 @@ var kickSite = Site{
 				Duration: c.Duration, Thumbnail: c.Thumbnail, URL: u.String()}
 			src := first(c.ClipURL, c.VideoURL)
 			if strings.Contains(src, ".m3u8") {
-				fs, _, err := HLSFormats(ctx, x.Client, src, nil)
+				fs, subs, _, err := HLSExtract(ctx, x.Client, src, nil)
 				if err != nil {
 					return nil, err
 				}
-				m.Formats = fs
+				m.Formats, m.Subtitles = fs, subs
 			} else if src != "" {
 				m.Formats = []media.Format{{ID: "clip", Ext: "mp4", URL: src, Protocol: "https"}}
 			}
@@ -289,6 +289,40 @@ func extractBilibili(ctx context.Context, x *Context, u *url.URL) (*media.Media,
 	}
 	if len(base.Formats) == 0 {
 		return nil, ErrNoMedia
+	}
+	// Best-effort subtitle lookup (works signed-in, or on videos with public CC).
+	subURL := fmt.Sprintf("https://api.bilibili.com/x/player/wbi/v2?bvid=%s&cid=%d", d.BVID, cid)
+	if sb, _, serr := netx.Get(ctx, &client, subURL, ref, 2<<20); serr == nil {
+		var pv2 struct {
+			Code int `json:"code"`
+			Data struct {
+				Subtitle struct {
+					Subtitles []struct {
+						Lan         string `json:"lan"`
+						LanDoc      string `json:"lan_doc"`
+						SubtitleURL string `json:"subtitle_url"`
+					} `json:"subtitles"`
+				} `json:"subtitle"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(sb, &pv2) == nil && pv2.Code == 0 {
+			for _, sub := range pv2.Data.Subtitle.Subtitles {
+				su := sub.SubtitleURL
+				if su == "" {
+					continue
+				}
+				if strings.HasPrefix(su, "//") {
+					su = "https:" + su
+				}
+				base.Subtitles = append(base.Subtitles, media.Subtitle{
+					Lang: sub.Lan,
+					Name: sub.LanDoc,
+					Ext:  "bcc",
+					URL:  su,
+					Auto: strings.HasPrefix(strings.ToLower(sub.Lan), "ai-"),
+				})
+			}
+		}
 	}
 	return base, nil
 }

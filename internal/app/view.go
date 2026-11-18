@@ -36,8 +36,6 @@ func (a *App) view(c *ui.Context) {
 			a.page = "downloads"
 			a.focusLink = true
 		}
-	} else if c.Shortcut(ui.Cmd, ui.KeyF) && a.page == "downloads" && len(a.items) > 0 {
-		a.focusSearch = true
 	} else if c.Shortcut(ui.Cmd, ui.KeyI) {
 		if a.page == "browser" && a.browserURL != "" {
 			a.openInspect(a.browserURL)
@@ -46,27 +44,33 @@ func (a *App) view(c *ui.Context) {
 		}
 	}
 
+	bar := c.TitleBar()
 	ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
-		ui.Sidebar(c, &a.page, func() {
-			ui.SidebarSection(c, "Downit", nil, func() {
-				ui.SidebarItem(c, "downloads", icDownload, "Downloads").Children(func() {
-					if n := a.activeCount(); n > 0 {
-						ui.Badge(c, fmt.Sprint(n))
-					}
+		ui.Column(c).Width(200).Background(t.Surface).BorderWidth(0, 1, 0, 0).BorderColor(t.Border).Children(func() {
+			if bar.Bottom > 0 {
+				ui.Box(c).Height(bar.Bottom).DragWindow()
+			}
+			ui.Sidebar(c, &a.page, func() {
+				ui.SidebarSection(c, "Downit", nil, func() {
+					ui.SidebarItem(c, "downloads", icDownload, "Downloads").Children(func() {
+						if n := a.activeCount(); n > 0 {
+							ui.Badge(c, fmt.Sprint(n))
+						}
+					})
+					ui.SidebarItem(c, "browser", icGlobe, "Browser").Children(func() {
+						if n := len(a.detectedStreams); n > 0 {
+							ui.Badge(c, fmt.Sprint(n))
+						}
+					})
+					ui.SidebarItem(c, "subs", icSubs, "Subscriptions").Children(func() {
+						if len(a.subs) > 0 {
+							ui.Badge(c, fmt.Sprint(len(a.subs)))
+						}
+					})
+					ui.SidebarItem(c, "settings", icSettings, "Settings")
 				})
-				ui.SidebarItem(c, "browser", icGlobe, "Browser").Children(func() {
-					if n := len(a.detectedStreams); n > 0 {
-						ui.Badge(c, fmt.Sprint(n))
-					}
-				})
-				ui.SidebarItem(c, "subs", icSubs, "Subscriptions").Children(func() {
-					if len(a.subs) > 0 {
-						ui.Badge(c, fmt.Sprint(len(a.subs)))
-					}
-				})
-				ui.SidebarItem(c, "settings", icSettings, "Settings")
-			})
-		}).Width(200).BorderWidth(0, 1, 0, 0).BorderColor(t.Border)
+			}).Grow(1)
+		})
 
 		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
 			switch a.page {
@@ -90,8 +94,7 @@ func (a *App) view(c *ui.Context) {
 // ---- downloads ---------------------------------------------------------------------------
 
 func (a *App) visibleItems() []*item {
-	q := strings.ToLower(strings.TrimSpace(a.filterQuery))
-	if a.filterMode == 0 && q == "" {
+	if a.filterMode == 0 {
 		return a.items
 	}
 	var out []*item
@@ -110,12 +113,6 @@ func (a *App) visibleItems() []*item {
 				continue
 			}
 		}
-		if q != "" {
-			hay := strings.ToLower(it.title + " " + it.site + " " + it.url + " " + it.quality)
-			if !strings.Contains(hay, q) {
-				continue
-			}
-		}
 		out = append(out, it)
 	}
 	return out
@@ -124,17 +121,91 @@ func (a *App) visibleItems() []*item {
 func (a *App) downloadsView(c *ui.Context) {
 	t := c.Theme()
 	// The link field and the choices for what to download.
-	ui.Row(c).Gap(8).Padding(14, 16).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
+	ui.Row(c).Gap(8).Padding(14, 16).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).DragWindow().Children(func() {
 		in := ui.TextInput(c.Key("link"), &a.link).Placeholder("Paste a link…").Label("Link").Grow(1)
 		if a.focusLink {
 			a.focusLink = false
 			in.Focus()
 		}
-		if in.Changed() && a.link != "" {
-			a.clipOffer = ""
+		if in.Changed() {
+			if a.link != "" {
+				a.clipOffer = ""
+			}
+			a.schedulePeek(a.link)
 		}
-		ui.Segmented(c.Key("mode"), &a.audioIdx, "Video", "Audio").Label("Download as")
-		ui.Select(c.Key("quality"), &a.quality, qualities).Label("Quality").Width(96).Disabled(a.audioIdx == 1)
+		mediaLabel := "Video · " + qualityLabel(a.quality)
+		if a.audioIdx == 1 {
+			af := strings.ToUpper(a.settings.AudioFormat)
+			if af == "" {
+				af = "M4A"
+			}
+			mediaLabel = "Audio (" + af + ")"
+		}
+		ui.PopoverMenuButton(c.Key("media-sel"), mediaLabel, func(m *ui.Menu) {
+			m.Item("Video").Disabled(true)
+			for _, q := range qualities {
+				if m.Item(qualityLabel(q)).Radio(a.audioIdx == 0 && a.quality == q).Chosen() {
+					a.audioIdx = 0
+					a.quality = q
+				}
+			}
+			m.Separator()
+			m.Item("Audio").Disabled(true)
+			af := strings.ToUpper(a.settings.AudioFormat)
+			if af == "" {
+				af = "M4A"
+			}
+			if m.Item("Audio only ("+af+")").Radio(a.audioIdx == 1).Chosen() {
+				a.audioIdx = 1
+			}
+		}).Label("Format").Disabled(a.subsOnly)
+
+		ui.PopoverMenuButton(c.Key("subs-sel"), a.subButtonLabel(), func(m *ui.Menu) {
+			cur := strings.TrimSpace(a.subLangs)
+			if m.Item("Off").Radio(!a.subsOnly && cur == "").Chosen() {
+				a.subsOnly = false
+				a.subLangs = ""
+			}
+			if m.Item("Subtitles only").Checked(a.subsOnly).Chosen() {
+				a.subsOnly = !a.subsOnly
+				if a.subsOnly && strings.TrimSpace(a.subLangs) == "" {
+					a.subLangs = "all"
+				}
+			}
+			if !a.subsOnly && a.audioIdx == 0 && a.settings.EmbedSubs {
+				if m.Item("Save beside video").Checked(a.subFiles).Chosen() {
+					a.subFiles = !a.subFiles
+				}
+			}
+			m.Separator()
+			m.Item("Languages").Disabled(true)
+			if m.Item("All languages").Radio(strings.EqualFold(cur, "all")).Chosen() {
+				a.subLangs = "all"
+			}
+			if m.Item("Auto-captions").Radio(strings.EqualFold(cur, "auto")).Chosen() {
+				a.subLangs = "auto"
+			}
+			if a.peekBusy && len(a.peekSubs) == 0 {
+				m.Separator()
+				m.Item("Checking available subtitles…").Disabled(true)
+			} else if tracks := uniqueSubTracks(a.peekSubs); len(tracks) > 0 {
+				m.Separator()
+				m.Item("Available").Disabled(true)
+				for _, tr := range tracks {
+					lbl := tr.Lang
+					if tr.Name != "" && tr.Name != tr.Lang {
+						lbl += " · " + tr.Name
+					}
+					if tr.Auto {
+						lbl += " (auto)"
+					}
+					if m.Item(lbl).Checked(hasSubLang(a.subLangs, tr.Lang)).Chosen() {
+						a.subLangs = toggleSubLang(a.subLangs, tr.Lang)
+					}
+				}
+			}
+		}).Label("Subtitles")
+
 		hasLinks := len(links(a.link)) > 0
 		if ui.Button(c.Key("inspect"), "Inspect").Disabled(!hasLinks).Tooltip("Choose format, playlist items, section or subtitles (⌘I)").Clicked() {
 			a.openInspect(a.link)
@@ -143,6 +214,7 @@ func (a *App) downloadsView(c *ui.Context) {
 		if go1.Clicked() || in.Submitted() {
 			if n := a.download(a.link); n > 0 {
 				a.link = ""
+				a.schedulePeek("")
 			} else {
 				c.Toast("That isn't a link")
 			}
@@ -169,16 +241,10 @@ func (a *App) downloadsView(c *ui.Context) {
 		})
 	}
 
-	// Filter and search bar when there are downloads.
+	// Filter bar when there are downloads.
 	if len(a.items) > 0 {
 		ui.Row(c).Gap(10).Padding(8, 16).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
 			ui.Segmented(c.Key("flt-mode"), &a.filterMode, "All", "Active", "Done", "Failed")
-			ui.Row(c).Grow(1)
-			sf := ui.SearchField(c.Key("flt-search"), &a.filterQuery).Placeholder("Filter downloads…").Width(220)
-			if a.focusSearch {
-				a.focusSearch = false
-				sf.Focus()
-			}
 		})
 	}
 
@@ -205,7 +271,6 @@ func (a *App) downloadsView(c *ui.Context) {
 					ui.Text(c, "No matching downloads").Bold()
 					if ui.Button(c.Key("flt-reset"), "Clear Filter").Clicked() {
 						a.filterMode = 0
-						a.filterQuery = ""
 					}
 				})
 			}
@@ -239,6 +304,37 @@ func (a *App) downloadsView(c *ui.Context) {
 			}
 		})
 	}
+}
+
+func qualityLabel(q string) string {
+	switch q {
+	case "", "best":
+		return "Best"
+	case "2160":
+		return "2160p (4K)"
+	default:
+		return q + "p"
+	}
+}
+
+func (a *App) subButtonLabel() string {
+	cur := strings.TrimSpace(a.subLangs)
+	if a.subsOnly {
+		if cur == "" {
+			cur = "all"
+		}
+		return "Subtitles only (" + cur + ")"
+	}
+	if cur != "" {
+		return "Subtitles: " + cur
+	}
+	if a.peekBusy && len(links(a.link)) == 1 {
+		return "Subtitles…"
+	}
+	if n := len(uniqueSubTracks(a.peekSubs)); n > 0 {
+		return fmt.Sprintf("Subtitles (%d)", n)
+	}
+	return "Subtitles: Off"
 }
 
 func (a *App) emptyState(c *ui.Context) {

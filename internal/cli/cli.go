@@ -208,7 +208,10 @@ func cmdGet(ctx context.Context, discard <-chan struct{}, args []string) int {
 	input := f.str("i", "input", "FILE", "read links from a file, one per line; - reads stdin")
 	items := f.str("", "items", "1,3,5-7", "choose playlist items")
 	section := f.str("", "section", "1:00-2:30", "keep only that part; 1:00- runs to the end")
-	subs := f.str("", "subs,sub-langs", "en,de", "download subtitles in these languages (all: every written one)")
+	subs := f.str("", "subs,sub-langs", "en,de", "download subtitles in these languages (en,de, all, or auto)")
+	subsOnly := f.boolean("", "subs-only", "download only subtitles, without video or audio")
+	subFiles := f.boolean("", "sub-files", "save subtitles beside the video instead of embedding")
+	subFormat := f.str("", "sub-format", "FMT", "subtitle file format: vtt or srt")
 	sRemove := f.str("", "sponsors-remove", "CATS", "cut SponsorBlock segments: default, all, or sponsor,intro,…")
 	sMark := f.str("", "sponsors-mark", "CATS", "mark SponsorBlock segments as chapters instead")
 	name := f.str("", "name", "TEMPLATE", "file name: {title} {site} {author} {quality} {date} {id}")
@@ -240,7 +243,7 @@ func cmdGet(ctx context.Context, discard <-chan struct{}, args []string) int {
 		}
 	}
 	o = core.Options{Output: *output, Audio: *audio, Quality: *quality, Formats: *format, To: *to, Items: *items, Section: *section,
-		SubLangs: *subs, SponsorsRemove: *sRemove, SponsorsMark: *sMark, Name: *name, CookieFile: *cookies, NoCookies: *noCookies,
+		SubLangs: *subs, SubsOnly: *subsOnly, SubFiles: *subFiles, SubFormat: *subFormat, SponsorsRemove: *sRemove, SponsorsMark: *sMark, Name: *name, CookieFile: *cookies, NoCookies: *noCookies,
 		Rate: *rate, Proxy: *proxy, Force: *force, MediaServer: *ms, Source: "cli"}
 	s, err := config.Load()
 	if err != nil {

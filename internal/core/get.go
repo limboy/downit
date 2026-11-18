@@ -32,8 +32,43 @@ type part struct {
 	format media.Format
 }
 
+// outputPaths resolves the showDir (if media-server), dir, and stem for one item.
+func (r *Runner) outputPaths(t Target, m *media.Media, quality string) (showDir, dir, stem string) {
+	vars := naming.Vars{Title: m.Title, Site: m.Site, Author: m.Author, Quality: quality, ID: m.ID, Playlist: t.Playlist, Index: t.Index, Date: m.Date}
+	root := r.O.Output
+	if root == "" {
+		root = r.S.Folder
+	}
+	root = config.ExpandHome(root)
+	if a, err := filepath.Abs(root); err == nil {
+		root = a
+	}
+	mediaServer := r.O.MediaServer || r.S.MediaServer
+	var base string
+	if mediaServer {
+		showDir, dir, base = naming.MediaServer(root, vars)
+	} else {
+		tpl := r.O.Name
+		if tpl == "" {
+			tpl = r.S.Name
+		}
+		if t.Playlist != "" && r.S.PlaylistFolders {
+			tpl = "{playlist}/" + tpl
+		}
+		if r.S.SiteFolders {
+			tpl = "{site}/" + tpl
+		}
+		rel := naming.Render(tpl, vars)
+		dir, base = filepath.Join(root, filepath.Dir(rel)), filepath.Base(rel)
+	}
+	return showDir, dir, filepath.Join(dir, base)
+}
+
 // download fetches and finishes one item.
 func (r *Runner) download(ctx context.Context, task int, t Target, m *media.Media, began time.Time) (Result, error) {
+	if r.O.SubsOnly {
+		return r.downloadSubsOnly(ctx, task, t, m, began)
+	}
 	if m.IsLive && r.O.NoLive {
 		return Result{}, fmt.Errorf("live streams can't be recorded here")
 	}
@@ -59,33 +94,8 @@ func (r *Runner) download(ctx context.Context, task int, t Target, m *media.Medi
 	}
 
 	vars := naming.Vars{Title: m.Title, Site: m.Site, Author: m.Author, Quality: sel.Quality, ID: m.ID, Playlist: t.Playlist, Index: t.Index, Date: m.Date}
-	root := r.O.Output
-	if root == "" {
-		root = r.S.Folder
-	}
-	root = config.ExpandHome(root)
-	if a, err := filepath.Abs(root); err == nil {
-		root = a
-	}
 	mediaServer := r.O.MediaServer || r.S.MediaServer
-	var dir, base, showDir string
-	if mediaServer {
-		showDir, dir, base = naming.MediaServer(root, vars)
-	} else {
-		tpl := r.O.Name
-		if tpl == "" {
-			tpl = r.S.Name
-		}
-		if t.Playlist != "" && r.S.PlaylistFolders {
-			tpl = "{playlist}/" + tpl
-		}
-		if r.S.SiteFolders {
-			tpl = "{site}/" + tpl
-		}
-		rel := naming.Render(tpl, vars)
-		dir, base = filepath.Join(root, filepath.Dir(rel)), filepath.Base(rel)
-	}
-	stem := filepath.Join(dir, base)
+	showDir, dir, stem := r.outputPaths(t, m, sel.Quality)
 	final := stem + "." + target
 
 	if r.S.SkipExisting && !r.O.Force && !m.IsLive {
@@ -396,7 +406,7 @@ func (r *Runner) finish(ctx context.Context, task int, m *media.Media, sel media
 		}
 	}
 	subs := r.subtitles(ctx, task, m, stem, target, audio)
-	if len(subs) > 0 && r.S.EmbedSubs && !audio {
+	if len(subs) > 0 && r.S.EmbedSubs && !r.O.SubFiles && !audio {
 		if err := step("Adding subtitles", target, func(in, out string) error { return ff.EmbedSubs(ctx, r.ffmpeg, in, out, subs) }); err == nil {
 			for _, s := range subs {
 				os.Remove(s.Path)
@@ -505,70 +515,6 @@ func (r *Runner) sponsors(ctx context.Context, task int, m *media.Media, cur *st
 		ch = append(ch, ff.Chapter{Start: pos, End: dur, Title: "Video"})
 	}
 	_ = step("Marking sponsors", ext, func(in, out string) error { return ff.Chapters(ctx, r.ffmpeg, in, out, ch) })
-}
-
-// PickSubtitle finds the best track for a language: written ones before
-// automatic, exact language before a regional variant.
-func PickSubtitle(m *media.Media, lang string) *media.Subtitle {
-	lang = strings.ToLower(lang)
-	var best *media.Subtitle
-	score := 0
-	for i := range m.Subtitles {
-		s := &m.Subtitles[i]
-		l := strings.ToLower(s.Lang)
-		sc := 0
-		switch {
-		case l == lang:
-			sc = 4
-		case strings.HasPrefix(l, lang+"-") || strings.HasPrefix(l, lang+"_"):
-			sc = 2
-		default:
-			continue
-		}
-		if !s.Auto {
-			sc += 4
-		}
-		if strings.HasSuffix(l, "-orig") {
-			sc++
-		}
-		if sc > score {
-			best, score = s, sc
-		}
-	}
-	return best
-}
-
-func (r *Runner) subtitles(ctx context.Context, task int, m *media.Media, stem, target string, audio bool) []ff.SubFile {
-	if len(r.subLangs) == 0 || audio || len(m.Subtitles) == 0 {
-		return nil
-	}
-	var langs []string
-	if len(r.subLangs) == 1 && r.subLangs[0] == "all" {
-		for _, s := range m.Subtitles {
-			if !s.Auto {
-				langs = append(langs, s.Lang)
-			}
-		}
-	} else {
-		langs = r.subLangs
-	}
-	r.Rep.Emit(ui.Event{Kind: "process", Task: task, Stage: "Downloading subtitles"})
-	var out []ff.SubFile
-	for _, l := range langs {
-		s := PickSubtitle(m, l)
-		if s == nil {
-			continue
-		}
-		body, _, err := netx.Get(ctx, r.Client, s.URL, m.Headers, 16<<20)
-		if err != nil {
-			continue
-		}
-		p := stem + "." + l + "." + s.Ext
-		if os.WriteFile(p, body, 0o644) == nil {
-			out = append(out, ff.SubFile{Path: p, Lang: l})
-		}
-	}
-	return out
 }
 
 // thumbnail saves the picture as stem.thumb.jpg (converting WebP when FFmpeg

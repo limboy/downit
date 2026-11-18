@@ -170,6 +170,28 @@ func extractArchive(ctx context.Context, x *Context, u *url.URL) (*media.Media, 
 		}
 		m.Formats = append(m.Formats, mf)
 	}
+	for _, f := range meta.Files {
+		ext := strings.ToLower(strings.TrimPrefix(path.Ext(f.Name), "."))
+		if ext != "vtt" && ext != "srt" {
+			continue
+		}
+		// Match subtitle files belonging to this item/key, or any if single video.
+		stemKey := strings.TrimSuffix(key, path.Ext(key))
+		if file != "" && !strings.HasPrefix(f.Name, stemKey) {
+			continue
+		}
+		baseName := strings.TrimSuffix(path.Base(f.Name), path.Ext(f.Name))
+		lang := "und"
+		if dot := strings.LastIndexByte(baseName, '.'); dot >= 0 && len(baseName)-dot-1 <= 10 {
+			lang = baseName[dot+1:]
+		}
+		m.Subtitles = append(m.Subtitles, media.Subtitle{
+			Lang: lang,
+			Name: path.Base(f.Name),
+			Ext:  ext,
+			URL:  "https://archive.org/download/" + id + "/" + escapePath(f.Name),
+		})
+	}
 	return m, nil
 }
 
@@ -263,7 +285,7 @@ func extractBluesky(ctx context.Context, x *Context, u *url.URL) (*media.Media, 
 	if v.Playlist == "" {
 		return nil, fmt.Errorf("this post has no video")
 	}
-	fs, _, err := HLSFormats(ctx, x.Client, v.Playlist, nil)
+	fs, subs, _, err := HLSExtract(ctx, x.Client, v.Playlist, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -287,6 +309,7 @@ func extractBluesky(ctx context.Context, x *Context, u *url.URL) (*media.Media, 
 		Thumbnail:   v.Thumbnail,
 		Date:        parseDate(post.Record.CreatedAt),
 		Formats:     fs,
+		Subtitles:   subs,
 		Extractor:   "bluesky",
 	}, nil
 }
@@ -365,9 +388,10 @@ var peertubeSite = Site{
 		if len(m.Formats) == 0 {
 			for _, p := range v.Playlist {
 				if p.PlaylistURL != "" {
-					fs, live, err := HLSFormats(ctx, x.Client, p.PlaylistURL, nil)
+					fs, subs, live, err := HLSExtract(ctx, x.Client, p.PlaylistURL, nil)
 					if err == nil {
 						m.Formats = append(m.Formats, fs...)
+						m.Subtitles = append(m.Subtitles, subs...)
 						m.IsLive = m.IsLive || live
 					}
 				}
@@ -375,6 +399,36 @@ var peertubeSite = Site{
 		}
 		if len(m.Formats) == 0 {
 			return nil, ErrNoMedia
+		}
+		var caps struct {
+			Data []struct {
+				Language struct {
+					ID    string `json:"id"`
+					Label string `json:"label"`
+				} `json:"language"`
+				CaptionPath string `json:"captionPath"`
+			} `json:"data"`
+		}
+		if getJSON(ctx, x, origin+"/api/v1/videos/"+url.PathEscape(id)+"/captions", &caps) == nil {
+			for _, cap := range caps.Data {
+				if cap.CaptionPath == "" || cap.Language.ID == "" {
+					continue
+				}
+				ext := strings.ToLower(strings.TrimPrefix(path.Ext(cap.CaptionPath), "."))
+				if ext == "" {
+					ext = "vtt"
+				}
+				cu := cap.CaptionPath
+				if !strings.Contains(cu, "://") {
+					cu = origin + cu
+				}
+				m.Subtitles = append(m.Subtitles, media.Subtitle{
+					Lang: cap.Language.ID,
+					Name: cap.Language.Label,
+					Ext:  ext,
+					URL:  cu,
+				})
+			}
 		}
 		return m, nil
 	},

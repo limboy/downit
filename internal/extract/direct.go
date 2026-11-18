@@ -33,11 +33,11 @@ func Direct(ctx context.Context, x *Context, u *url.URL, title string) (*media.M
 	}
 	ext := strings.ToLower(strings.TrimPrefix(path.Ext(u.Path), "."))
 	if ext == "m3u8" {
-		fs, live, err := HLSFormats(ctx, x.Client, u.String(), x.Headers)
+		fs, subs, live, err := HLSExtract(ctx, x.Client, u.String(), x.Headers)
 		if err != nil {
 			return nil, err
 		}
-		m.Formats, m.IsLive = fs, live
+		m.Formats, m.Subtitles, m.IsLive = fs, subs, live
 		return m, nil
 	}
 	size, ctype, err := probe(ctx, x.Client, u.String(), x.Headers)
@@ -45,11 +45,11 @@ func Direct(ctx context.Context, x *Context, u *url.URL, title string) (*media.M
 		return nil, err
 	}
 	if strings.Contains(ctype, "mpegurl") {
-		fs, live, err := HLSFormats(ctx, x.Client, u.String(), x.Headers)
+		fs, subs, live, err := HLSExtract(ctx, x.Client, u.String(), x.Headers)
 		if err != nil {
 			return nil, err
 		}
-		m.Formats, m.IsLive = fs, live
+		m.Formats, m.Subtitles, m.IsLive = fs, subs, live
 		return m, nil
 	}
 	if ext == "" || !media.MediaExts[ext] {
@@ -123,24 +123,31 @@ func extFromType(ct string) string {
 
 // HLSFormats reads an HLS playlist and lists one format per stream.
 func HLSFormats(ctx context.Context, c *http.Client, u string, headers map[string]string) ([]media.Format, bool, error) {
+	fs, _, live, err := HLSExtract(ctx, c, u, headers)
+	return fs, live, err
+}
+
+// HLSExtract reads an HLS playlist and lists its formats and subtitle renditions.
+func HLSExtract(ctx context.Context, c *http.Client, u string, headers map[string]string) ([]media.Format, []media.Subtitle, bool, error) {
 	body, resp, err := netx.Get(ctx, c, u, headers, 4<<20)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	final := resp.Request.URL.String()
 	text := string(body)
 	if !hls.IsMaster(text) {
 		p, err := hls.ParseMedia(final, text)
 		if err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
-		return []media.Format{{ID: "hls", Ext: "mp4", URL: final, Protocol: "m3u8", Headers: headers}}, !p.Ended, nil
+		return []media.Format{{ID: "hls", Ext: "mp4", URL: final, Protocol: "m3u8", Headers: headers}}, nil, !p.Ended, nil
 	}
 	m, err := hls.ParseMaster(final, text)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	var out []media.Format
+	var subs []media.Subtitle
 	seen := map[string]int{}
 	uniq := func(id string) string {
 		seen[id]++
@@ -151,7 +158,21 @@ func HLSFormats(ctx context.Context, c *http.Client, u string, headers map[strin
 	}
 	audioURL := map[string]bool{}
 	for _, r := range m.Renditions {
-		if r.Type != "AUDIO" || r.URL == "" {
+		if r.URL == "" {
+			continue
+		}
+		if r.Type == "SUBTITLES" {
+			lang := first(r.Language, slug(r.Name), "und")
+			ext := "vtt"
+			if pu, perr := url.Parse(r.URL); perr == nil {
+				if e := strings.ToLower(strings.TrimPrefix(path.Ext(pu.Path), ".")); e == "srt" || e == "vtt" {
+					ext = e
+				}
+			}
+			subs = append(subs, media.Subtitle{Lang: lang, Name: r.Name, Ext: ext, URL: r.URL})
+			continue
+		}
+		if r.Type != "AUDIO" {
 			continue
 		}
 		audioURL[r.GroupID] = true
@@ -200,7 +221,7 @@ func HLSFormats(ctx context.Context, c *http.Client, u string, headers map[strin
 			}
 		}
 	}
-	return out, live, nil
+	return out, subs, live, nil
 }
 
 func slug(s string) string {

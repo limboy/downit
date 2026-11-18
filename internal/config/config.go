@@ -54,6 +54,7 @@ type Settings struct {
 	DateFiles       bool   `json:"date-files" desc:"Date files when they were published"`
 	Sponsors        string `json:"sponsors" desc:"Sponsors in YouTube videos (SponsorBlock)" values:"keep,mark,remove"`
 	Subs            string `json:"subs" desc:"Subtitle languages to download, e.g. en,de (empty: none)"`
+	SubFormat       string `json:"sub-format" desc:"Subtitle file format" values:"vtt,srt"`
 	EmbedSubs       bool   `json:"embed-subs" desc:"Put subtitles inside videos instead of beside them"`
 	Downloads       int    `json:"downloads" desc:"Downloads at once" min:"1" max:"16"`
 	Connections     int    `json:"connections" desc:"Connections per download" min:"1" max:"32"`
@@ -79,6 +80,7 @@ func Defaults() Settings {
 		Metadata:       true,
 		DateFiles:      true,
 		Sponsors:       "keep",
+		SubFormat:      "srt",
 		Downloads:      2,
 		Connections:    4,
 		BrowserCookies: true,

@@ -62,7 +62,8 @@ many public videos for signed-out viewers. A Netscape cookie file
 | `downit mcp` | serve AI agents over MCP on stdio |
 
 `downit get` flags: `-o DIR`, `-a`, `-q best|2160|…|360`, `-f IDS`, `--to FORMAT`,
-`-i FILE|-`, `--items 1,3,5-7`, `--section 1:00-2:30`, `--subs en,de`,
+`-i FILE|-`, `--items 1,3,5-7`, `--section 1:00-2:30`, `--subs en,de|all|auto`,
+`--subs-only`, `--sub-files`, `--sub-format vtt|srt`,
 `--sponsors-remove default`, `--sponsors-mark …`, `--name TEMPLATE`, `--cookies FILE`,
 `--no-cookies`, `--rate 2M`, `--proxy URL`, `--force`, `--media-server`, `--json`, `--quiet`.
 Flags can go before or after links.
