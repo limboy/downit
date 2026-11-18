@@ -58,7 +58,7 @@ func (a *App) view(c *ui.Context) {
 						}
 					})
 					ui.SidebarItem(c, "browser", icGlobe, "Browser").Children(func() {
-						if n := len(a.detectedStreams); n > 0 {
+						if n := len(a.visibleStreams()); n > 0 {
 							ui.Badge(c, fmt.Sprint(n))
 						}
 					})
@@ -290,7 +290,7 @@ func (a *App) downloadsView(c *ui.Context) {
 			if active > 0 {
 				label = fmt.Sprintf("%d running · %d finished", active, finished)
 			}
-			ui.Text(c, label).FontSize(12).TextColor(t.TextMuted).Grow(1)
+			ui.Text(c, label).FontSize(12).TextColor(t.TextMuted).FontFeatures("tnum").Grow(1)
 			if active > 1 {
 				if ui.Button(c.Key("stop-all"), "Stop All").Clicked() {
 					a.stopAll()
@@ -434,7 +434,7 @@ func (a *App) row(c *ui.Context, it *item) {
 
 		ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
 			ui.Text(c, it.title).SingleLine().Bold()
-			ui.Text(c, a.statusLine(it)).SingleLine().FontSize(12).TextColor(a.statusColor(c, it))
+			ui.Text(c, a.statusLine(it)).SingleLine().FontSize(12).TextColor(a.statusColor(c, it)).FontFeatures("tnum")
 			switch {
 			case it.status == stLooking || it.status == stProcessing:
 				ui.Progress(c, -1).Label(a.statusLine(it)).Height(4)
@@ -451,15 +451,17 @@ func (a *App) row(c *ui.Context, it *item) {
 		ui.Row(c).Gap(4).Children(func() {
 			switch {
 			case it.status.active():
-				label := "Stop"
+				ic := icPause
+				label := "Pause"
 				if it.live {
+					ic = icStop
 					if it.job != nil && it.job.stopped.Load() {
 						label = "Click again to discard recording"
 					} else {
 						label = "Stop and save the recording"
 					}
 				}
-				if a.iconButton(c, "stop", icStop, label) {
+				if a.iconButton(c, "stop", ic, label) {
 					a.stop(it)
 				}
 			case it.status == stDone:

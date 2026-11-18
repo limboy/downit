@@ -214,6 +214,70 @@ func TestTopSelectsAndSubHelpers(t *testing.T) {
 	}
 }
 
+func TestBrowserDownloadKeepsTitleAndCover(t *testing.T) {
+	a := newTestApp(t)
+	a.browserTitle = "JUFE-632 · Page Title"
+	a.detectedStreams = []detectedStream{{
+		URL:    "https://cdn.example.com/hls/master.m3u8",
+		Kind:   "hls",
+		Poster: "https://cdn.example.com/cover.jpg",
+	}}
+	if got := a.posterFor("https://cdn.example.com/hls/master.m3u8"); got != "https://cdn.example.com/cover.jpg" {
+		t.Errorf("posterFor = %q", got)
+	}
+	if got := a.streamTitle(a.detectedStreams[0]); got != "JUFE-632 · Page Title" {
+		t.Errorf("streamTitle = %q", got)
+	}
+
+	// A row's own cover art survives the engine's info event.
+	j := &job{id: 7, cancel: func() {}}
+	it := &item{key: a.newKey(), url: "https://cdn.example.com/hls/master.m3u8", title: "Cover Clip", status: stLooking, job: j, when: time.Now(), frac: -1,
+		thumbURL: "https://cdn.example.com/cover.jpg"}
+	a.items = []*item{it}
+	a.byTask[[2]int64{7, 1}] = it
+	a.apply(7, dui.Event{Kind: "info", Task: 1, Title: "master", Site: "Example", Quality: "best", Path: "/tmp/master.ts"})
+	if it.thumbURL != "https://cdn.example.com/cover.jpg" {
+		t.Errorf("info event dropped the cover: %q", it.thumbURL)
+	}
+}
+
+func TestFilterDetectedStreams(t *testing.T) {
+	got := filterDetectedStreams([]detectedStream{
+		{URL: "https://akuma-trstin.mushroomtrack.com/hls/H0yX6RBdk/63378.m3u8", Kind: "hls", Duration: 9274},
+		{URL: "https://z6v2p9a8.bkcdn.net/library/994432/743aeccc159a01.mp4", Kind: "video", Duration: 10},
+		{URL: "https://securepubads.g.doubleclick.net/openads/preroll.m3u8", Kind: "hls", Duration: 12},
+		{URL: "https://ads.example.com/creative/1.mp4", Kind: "video"},
+		{URL: "https://example.com/short-clip.mp4", Kind: "video", Duration: 8},
+	}, nil)
+	if len(got) != 1 {
+		t.Fatalf("got %d streams: %+v", len(got), got)
+	}
+	if got[0].Duration != 9274 {
+		t.Errorf("kept the wrong stream: %+v", got)
+	}
+
+	// Durations learned by probing count too: without them the ad stays.
+	learned := map[string]float64{
+		"https://akuma-trstin.mushroomtrack.com/hls/H0yX6RBdk/63378.m3u8":  9274,
+		"https://z6v2p9a8.bkcdn.net/library/994432/0b75918501.mp4":          10,
+		"https://z6v2p9a8.bkcdn.net/library/984100/3161635139.mp4":          5,
+	}
+	probed := filterDetectedStreams([]detectedStream{
+		{URL: "https://akuma-trstin.mushroomtrack.com/hls/H0yX6RBdk/63378.m3u8", Kind: "hls"},
+		{URL: "https://z6v2p9a8.bkcdn.net/library/994432/0b75918501.mp4", Kind: "video"},
+		{URL: "https://z6v2p9a8.bkcdn.net/library/984100/3161635139.mp4", Kind: "video"},
+	}, func(st detectedStream) float64 { return learned[st.URL] })
+	if len(probed) != 1 || !strings.Contains(probed[0].URL, "63378.m3u8") {
+		t.Errorf("probed ads not dropped: %+v", probed)
+	}
+
+	// Without a long stream beside it, a short clip stays.
+	short := filterDetectedStreams([]detectedStream{{URL: "https://example.com/short.mp4", Kind: "video", Duration: 8}}, nil)
+	if len(short) != 1 {
+		t.Errorf("a lone short clip was dropped: %+v", short)
+	}
+}
+
 func TestHelpers(t *testing.T) {
 	got := links("see https://youtu.be/abc, and\nhttps://vimeo.com/1 https://youtu.be/abc")
 	if len(got) != 2 || got[0] != "https://youtu.be/abc" || got[1] != "https://vimeo.com/1" {

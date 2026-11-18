@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"strings"
 	"time"
 
@@ -28,6 +29,15 @@ type detectedStream struct {
 	ContentType string  `json:"ct,omitempty"`
 	Source      string  `json:"src,omitempty"`
 	Duration    float64 `json:"dur,omitempty"`
+	Poster      string  `json:"poster,omitempty"`
+}
+
+// pageInfo is what the page says about itself: its title, cover and site.
+type pageInfo struct {
+	Title  string `json:"title"`
+	Poster string `json:"poster"`
+	Site   string `json:"site"`
+	URL    string `json:"url"`
 }
 
 type streamInfo struct {
@@ -76,23 +86,49 @@ const streamSnifferScript = `(() => {
 	};
 
 	const seen = new Map();
-	const report = (u, ct, src, dur) => {
+	const report = (u, ct, src, dur, poster) => {
 		try {
 			const abs = new URL(u, location.href).href;
 			const kind = classify(abs, ct);
 			if (!kind) return;
 			const d = (typeof dur === "number" && Number.isFinite(dur) && dur > 0) ? dur : 0;
+			const p = (typeof poster === "string" && /^https?:/i.test(poster)) ? poster : "";
 			if (window === window.top) {
 				const prev = seen.get(abs);
 				if (prev) {
 					if (d > 0 && !prev.dur) prev.dur = d;
+					if (p && !prev.poster) prev.poster = p;
 				} else if (seen.size < 60) {
-					seen.set(abs, { url: abs, kind, ct: ct || "", src: src || "", dur: d });
+					seen.set(abs, { url: abs, kind, ct: ct || "", src: src || "", dur: d, poster: p });
 				}
 			} else {
-				window.top.postMessage({ __downitStream: { url: abs, kind, ct: ct || "", src: src || "", dur: d } }, "*");
+				window.top.postMessage({ __downitStream: { url: abs, kind, ct: ct || "", src: src || "", dur: d, poster: p } }, "*");
 			}
 		} catch (_) {}
+	};
+
+	const meta = (names) => {
+		for (const n of names) {
+			const el = document.querySelector('meta[property="' + n + '"], meta[name="' + n + '"]');
+			const v = el && (el.getAttribute("content") || "");
+			if (v) return v;
+		}
+		return "";
+	};
+	const pageInfo = () => {
+		let poster = meta(["og:image", "og:image:secure_url", "twitter:image", "twitter:image:src"]);
+		if (!poster) {
+			const v = document.querySelector("video[poster]");
+			if (v) poster = v.poster || "";
+		}
+		if (!poster && document.body) {
+			for (const img of document.images) {
+				if (img.naturalWidth >= 200 && /^https?:/i.test(img.src)) { poster = img.src; break; }
+			}
+		}
+		const title = meta(["og:title", "twitter:title"]) || document.title || "";
+		const site = meta(["og:site_name"]) || location.hostname;
+		return { title, poster, site, url: location.href };
 	};
 
 	if (window === window.top) {
@@ -102,12 +138,14 @@ const streamSnifferScript = `(() => {
 			const prev = seen.get(d.url);
 			if (prev) {
 				if (d.dur > 0 && !prev.dur) prev.dur = d.dur;
+				if (d.poster && !prev.poster) prev.poster = d.poster;
 			} else if (seen.size < 60) {
 				seen.set(d.url, d);
 			}
 		});
 		window.__downitStreams = () => Array.from(seen.values());
 		window.__downitClearStreams = () => seen.clear();
+		window.__downitPageInfo = pageInfo;
 	}
 
 	const origFetch = window.fetch;
@@ -144,7 +182,8 @@ const streamSnifferScript = `(() => {
 				const s = el.currentSrc || el.src || el.getAttribute("src");
 				const media = (el.tagName === "SOURCE" ? el.parentElement : el);
 				const dur = media && Number.isFinite(media.duration) && media.duration > 0 ? media.duration : 0;
-				if (s) report(s, el.getAttribute("type") || "", "element", dur);
+				const poster = media && media.tagName === "VIDEO" ? (media.poster || "") : "";
+				if (s) report(s, el.getAttribute("type") || "", "element", dur, poster);
 			});
 		} catch (_) {}
 	};
@@ -192,6 +231,8 @@ func (a *App) initBrowser() {
 		a.browserCanForward = p.CanGoForward()
 		a.browserLoading = p.IsLoading()
 		a.detectedStreams = nil
+		a.browserPoster = ""
+		a.browserSite = ""
 		if a.win != nil {
 			a.win.Invalidate()
 		}
@@ -246,9 +287,25 @@ func (a *App) pollBrowserStreams() {
 		if json.Unmarshal([]byte(raw), &streams) != nil {
 			return
 		}
+		// The page's own cover, for streams the player shows no poster of.
+		poster, site := "", ""
+		if w, err := p.EvalContext(ctx, "window.__downitPageInfo ? JSON.stringify(window.__downitPageInfo()) : ''"); err == nil {
+			if s, _ := w.(string); s != "" {
+				var info pageInfo
+				if json.Unmarshal([]byte(s), &info) == nil {
+					poster, site = info.Poster, info.Site
+				}
+			}
+		}
 		a.update(func() {
 			a.detectedStreams = streams
-			a.probeMissingStreams(streams)
+			if poster != "" {
+				a.browserPoster = poster
+			}
+			if site != "" {
+				a.browserSite = site
+			}
+			a.probeMissingStreams(a.detectedStreams)
 		})
 	}()
 }
@@ -472,6 +529,8 @@ func (a *App) navigateBrowser(raw string) {
 	a.browserURL = u
 	a.browserInput = u
 	a.detectedStreams = nil
+	a.browserPoster = ""
+	a.browserSite = ""
 	a.browserLoading = true
 	if a.browser != nil {
 		_ = a.browser.Page().LoadURL(u)
@@ -497,12 +556,24 @@ func (a *App) downloadFromBrowser(targetURL, title string, isStream bool) {
 		return
 	}
 	pageURL := a.browserURL
+	poster := firstNonEmpty(a.posterFor(targetURL), a.browserPoster)
 	var ua string
 	if a.browser != nil {
 		ua = a.browser.Page().UserAgent()
 	}
 	go func() {
 		_, _, _ = syncBrowserCookies()
+		// The page's own idea of its title and cover beats a file name.
+		info := a.readPageInfo()
+		if title == "" {
+			title = info.Title
+		}
+		if poster == "" {
+			poster = info.Poster
+		}
+		if title == "" {
+			title = info.Site
+		}
 		headers := map[string]string{}
 		if isStream && pageURL != "" {
 			headers["Referer"] = pageURL
@@ -515,21 +586,61 @@ func (a *App) downloadFromBrowser(targetURL, title string, isStream bool) {
 		}
 		a.update(func() {
 			opts := core.Options{
-				Audio:   a.audioIdx == 1,
-				Quality: a.quality,
-				Source:  "app",
-				Headers: headers,
+				Audio:     a.audioIdx == 1,
+				Quality:   a.quality,
+				Source:    "app",
+				Headers:   headers,
+				Thumbnail: poster,
 			}
 			if opts.Quality == "best" {
 				opts.Quality = ""
 			}
 			it := a.startWithOptions(targetURL, opts, nil)
-			if title != "" && it != nil && it.title == shortLink(targetURL) {
-				it.title = title
+			if it != nil {
+				if title != "" {
+					it.title, it.titled = title, true
+				}
+				if poster != "" {
+					it.thumbURL = poster
+					it.thumbRef = pageURL
+					if b, ok := a.thumbs[poster]; ok {
+						it.thumb = b
+						it.asked = true
+					}
+				}
 			}
 			a.toasts = append(a.toasts, "Added to Downloads: "+firstNonEmpty(title, shortLink(targetURL)))
 		})
 	}()
+}
+
+// posterFor returns the cover the page showed for a stream, if it caught one.
+func (a *App) posterFor(u string) string {
+	for _, st := range a.detectedStreams {
+		if st.URL == u && st.Poster != "" {
+			return st.Poster
+		}
+	}
+	return ""
+}
+
+// readPageInfo asks the page for its title and cover art.
+func (a *App) readPageInfo() pageInfo {
+	if a.browser == nil || a.browser.IsDestroyed() {
+		return pageInfo{}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	v, err := a.browser.Page().EvalContext(ctx, "window.__downitPageInfo ? JSON.stringify(window.__downitPageInfo()) : ''")
+	if err != nil {
+		return pageInfo{}
+	}
+	raw, _ := v.(string)
+	var info pageInfo
+	if raw == "" || json.Unmarshal([]byte(raw), &info) != nil {
+		return pageInfo{}
+	}
+	return info
 }
 
 func (a *App) browserView(c *ui.Context) {
@@ -642,24 +753,19 @@ func (a *App) browserView(c *ui.Context) {
 		})
 
 		// Detected streams drawer toggle.
+		streams := a.visibleStreams()
 		streamLabel := "Media"
-		if len(a.detectedStreams) > 0 {
-			streamLabel = fmt.Sprintf("Media (%d)", len(a.detectedStreams))
+		if n := len(streams); n > 0 {
+			streamLabel = fmt.Sprintf("Media (%d)", n)
 		}
-		streamBtn := ui.Button(c.Key("b-streams"), streamLabel).Tooltip("Streams detected on this page")
-		if len(a.detectedStreams) > 0 && a.streamDrawer {
-			streamBtn.Background(t.Surface)
-		}
+		streamBtn := ui.Button(c.Key("b-streams"), streamLabel).Tooltip("Streams detected on this page").Selected(a.streamDrawer)
 		if streamBtn.Clicked() {
 			a.streamDrawer = !a.streamDrawer
 			a.pollBrowserStreams()
 		}
 
-		// Download current page URL.
+		// Inspect the current page's link.
 		canDL := strings.HasPrefix(a.browserURL, "http://") || strings.HasPrefix(a.browserURL, "https://")
-		if ui.PrimaryButton(c.Key("b-dl"), "Download Page").Disabled(!canDL).Clicked() {
-			a.downloadFromBrowser(a.browserURL, a.browserTitle, false)
-		}
 		if ui.Button(c.Key("b-inspect"), "Inspect").Disabled(!canDL).Tooltip("Inspect formats & playlist items").Clicked() {
 			a.openInspect(a.browserURL)
 		}
@@ -685,17 +791,15 @@ func (a *App) browserView(c *ui.Context) {
 
 func (a *App) streamsPanel(c *ui.Context) {
 	t := c.Theme()
+	streams := a.visibleStreams()
 	ui.Column(c).Width(310).BorderWidth(0, 0, 0, 1).BorderColor(t.Border).Background(t.Surface).Children(func() {
 		ui.Row(c).Padding(10, 12).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
-			ui.Text(c, fmt.Sprintf("Detected Media (%d)", len(a.detectedStreams))).Bold().Grow(1)
+			ui.Text(c, fmt.Sprintf("Detected Media (%d)", len(streams))).Bold().Grow(1)
 			if a.iconButton(c, "st-refresh", icRefresh, "Rescan page") {
 				a.pollBrowserStreams()
 			}
-			if a.iconButton(c, "st-close", icClose, "Close") {
-				a.streamDrawer = false
-			}
 		})
-		if len(a.detectedStreams) == 0 {
+		if len(streams) == 0 {
 			ui.Column(c).Grow(1).Center().Padding(20).Gap(6).Children(func() {
 				ui.Icon(c, icStream).FontSize(28).TextColor(t.TextMuted)
 				ui.Text(c, "No streams detected yet").Bold()
@@ -706,35 +810,163 @@ func (a *App) streamsPanel(c *ui.Context) {
 		}
 		ui.Scroll(c.Key("streams-scroll")).Grow(1).Children(func() {
 			ui.Column(c).Padding(8).Gap(6).Children(func() {
-				for idx, st := range a.detectedStreams {
+				for idx, st := range streams {
 					st := st
-					ui.Column(c.Key(fmt.Sprintf("st-%d-%s", idx, st.URL))).Padding(8, 10).Radius(8).Border(1, t.Border).Background(t.Background).Gap(4).Children(func() {
-						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-							ui.Badge(c, strings.ToUpper(st.Kind))
-							ui.Text(c, streamLabel(st.URL)).SingleLine().Bold().Grow(1)
-							if d := a.streamDurationLabel(st); d != "" {
-								ui.Text(c, d).FontSize(11).TextColor(t.TextMuted).SingleLine()
+					cover := a.coverFor(a.streamCoverURL(st))
+					title := a.streamTitle(st)
+					ui.Column(c.Key(fmt.Sprintf("st-%d-%s", idx, st.URL))).Padding(8, 10).Radius(8).Border(1, t.Border).Background(t.Background).Gap(8).Children(func() {
+						// Cover, filling the card's width; the link it came from stays hidden.
+						ui.Box(c).Radius(6).Clip().Background(t.Surface).Center().Children(func() {
+							if cover != nil {
+								ui.Image(c, cover).Grow(1).AspectRatio(16.0/9.0).Fit(ui.Cover)
+							} else {
+								ui.Box(c).Height(88).Center().Children(func() {
+									ui.Icon(c, icFilm).FontSize(24).TextColor(t.TextMuted)
+								})
 							}
 						})
-						ui.Text(c, shortLink(st.URL)).SingleLine().FontSize(11).TextColor(t.TextMuted)
-						ui.Row(c).Gap(6).Justify(ui.End).Children(func() {
-							if ui.Button(c.Key("cp"), "Copy").Clicked() {
-								mygo.Clipboard.WriteText(st.URL)
-								c.Toast("Copied stream link")
-							}
-							if ui.PrimaryButton(c.Key("dl"), "Download").Clicked() {
-								title := a.browserTitle
-								if title == "" {
-									title = streamLabel(st.URL)
+						ui.Column(c).Gap(4).Children(func() {
+							ui.Text(c, title).FontSize(13).Bold().MaxLines(2)
+							ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+								ui.Badge(c, strings.ToUpper(st.Kind))
+								if d := a.streamDurationLabel(st); d != "" {
+									ui.Text(c, d).FontSize(11).TextColor(t.TextMuted).FontFeatures("tnum").SingleLine()
 								}
-								a.downloadFromBrowser(st.URL, title, true)
-							}
+								ui.Row(c).Grow(1)
+								cp := ui.Row(c.Key("cp")).Tooltip("Copy stream link").Children(func() {
+									ui.Icon(c, icCopy).FontSize(15).TextColor(t.TextMuted)
+								})
+								if cp.Clicked() {
+									mygo.Clipboard.WriteText(st.URL)
+									c.Toast("Copied stream link")
+								}
+							})
 						})
+						if ui.PrimaryButton(c.Key("dl"), "Download").Grow(1).Clicked() {
+							a.downloadFromBrowser(st.URL, title, true)
+						}
 					})
 				}
 			})
 		})
 	})
+}
+
+// streamCoverURL is where a stream's cover art is: the poster the player
+// showed, else the page's own picture.
+func (a *App) streamCoverURL(st detectedStream) string {
+	if st.Poster != "" {
+		return st.Poster
+	}
+	return a.browserPoster
+}
+
+// streamTitle is the page's title for a stream, or its file name.
+func (a *App) streamTitle(st detectedStream) string {
+	if t := strings.TrimSpace(a.browserTitle); t != "" {
+		return t
+	}
+	return streamLabel(st.URL)
+}
+
+// coverFor returns the cover art at u, fetching it once and caching it.
+func (a *App) coverFor(u string) *ui.Bitmap {
+	if u == "" || a.thumbs == nil || a.client == nil {
+		return nil
+	}
+	if b, ok := a.thumbs[u]; ok {
+		return b
+	}
+	if a.thumbAsk == nil {
+		a.thumbAsk = map[string]bool{}
+	}
+	if a.thumbAsk[u] {
+		return nil
+	}
+	a.thumbAsk[u] = true
+	go func() {
+		data, err := a.client.get(u)
+		var b *ui.Bitmap
+		if err == nil {
+			b, _ = ui.DecodeBitmap(data)
+		}
+		a.update(func() {
+			if b == nil {
+				delete(a.thumbAsk, u)
+				return
+			}
+			a.thumbs[u] = b
+			for _, x := range a.items {
+				if x.thumbURL == u {
+					x.thumb = b
+				}
+			}
+		})
+	}()
+	return nil
+}
+
+var (
+	reAdStream = regexp.MustCompile(`(?i)(doubleclick|googlesyndication|adservice|adsystem|imasdk|amazon-adsystem|smartadserver|teads|spotx|freewheel|springserve|innovid|/ads?(?:/|\?|=)|advert|preroll|pre-roll|midroll|postroll|/vast|vmap|popunder|/track(?:ing)?/|analytics|beacon)`)
+	reAdHost   = regexp.MustCompile(`(?i)^(?:ads?|adserver|adserv|track|tracking|analytics|pixel|beacon|stats|metrics)[.-]|(?:^|[.-])ads?[.-]`)
+	reAdName   = regexp.MustCompile(`(?i)(?:^|[/_.-])(?:ad|ads|advert|preroll|midroll|postroll|promo|sponsor|bumper)(?:[/_.-]|$)`)
+)
+
+// filterDetectedStreams drops the ad reels a player loads beside the video:
+// known ad hosts and paths, and a very short clip that comes with a long one.
+// durations gives each stream's length, as probing may learn it later.
+func filterDetectedStreams(in []detectedStream, durations func(detectedStream) float64) []detectedStream {
+	if len(in) == 0 {
+		return in
+	}
+	if durations == nil {
+		durations = func(st detectedStream) float64 { return st.Duration }
+	}
+	var longest float64
+	hasStream := false
+	for _, st := range in {
+		if st.Kind == "hls" || st.Kind == "dash" {
+			hasStream = true
+		}
+		if d := durations(st); d > longest {
+			longest = d
+		}
+	}
+	longForm := longest >= 60 || hasStream
+	out := make([]detectedStream, 0, len(in))
+	for _, st := range in {
+		host := ""
+		if u, err := url.Parse(st.URL); err == nil {
+			host = u.Hostname()
+		}
+		if reAdHost.MatchString(host) || reAdStream.MatchString(st.URL) || reAdName.MatchString(st.URL) {
+			continue
+		}
+		// A clip of seconds beside a full video is a preroll or midroll.
+		if longForm && st.Kind != "hls" && st.Kind != "dash" {
+			if d := durations(st); d > 0 && d < 20 {
+				continue
+			}
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+// streamLength is what is known of a stream's length, from the page or probing.
+func (a *App) streamLength(st detectedStream) float64 {
+	if st.Duration > 0 {
+		return st.Duration
+	}
+	if info := a.streamMeta[st.URL]; info != nil {
+		return info.duration
+	}
+	return 0
+}
+
+// visibleStreams leaves out the ads among the detected streams.
+func (a *App) visibleStreams() []detectedStream {
+	return filterDetectedStreams(a.detectedStreams, a.streamLength)
 }
 
 func (a *App) streamDurationLabel(st detectedStream) string {

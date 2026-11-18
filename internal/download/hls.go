@@ -1,6 +1,7 @@
 package download
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"downit/internal/hls"
+	"downit/internal/netx"
 )
 
 // ErrDRM means the stream is encrypted in a way only licensed players can open.
@@ -32,22 +34,66 @@ type hlsRun struct {
 	isFMP4 bool
 }
 
+func isThrottle403(err error) bool {
+	var se *netx.StatusError
+	return errors.As(err, &se) && (se.Code == 403 || se.Code == 429)
+}
+
+func readBody(r io.Reader, sizeHint int64) ([]byte, error) {
+	if sizeHint > 0 && sizeHint < 64<<20 {
+		var buf bytes.Buffer
+		buf.Grow(int(sizeHint))
+		if _, err := buf.ReadFrom(r); err != nil {
+			return nil, err
+		}
+		return buf.Bytes(), nil
+	}
+	return io.ReadAll(r)
+}
+
 func (r *hlsRun) fetch(ctx context.Context, u string, br *hls.ByteRange) ([]byte, error) {
 	var out []byte
-	err := retry(ctx, 6, func() error {
+	var lastErr error
+	const attempts = 6
+	for i := 0; i < attempts; i++ {
 		rng := ""
 		if br != nil {
 			rng = fmt.Sprintf("bytes=%d-%d", br.Offset, br.Offset+br.Length-1)
 		}
 		resp, err := r.j.request(ctx, u, rng)
-		if err != nil {
-			return err
+		if err == nil {
+			out, err = readBody(r.j.Limiter.Reader(ctx, resp.Body), resp.ContentLength)
+			resp.Body.Close()
+			if err == nil {
+				return out, nil
+			}
 		}
-		defer resp.Body.Close()
-		out, err = io.ReadAll(r.j.Limiter.Reader(ctx, resp.Body))
-		return err
-	})
-	return out, err
+		lastErr = err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// Retry transient 403/429 mid-stream per worker with short backoff so
+		// healthy workers keep streaming without tearing down connections.
+		if isThrottle403(err) {
+			if i == attempts-1 || (r.j.Progress.SegDone.Load() == 0 && i >= 1) {
+				return nil, err
+			}
+		} else if netx.Permanent(err) || i == attempts-1 {
+			return nil, err
+		}
+		d := time.Duration(1<<i) * 250 * time.Millisecond
+		if d > 4*time.Second {
+			d = 4 * time.Second
+		}
+		t := time.NewTimer(d)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			return nil, ctx.Err()
+		}
+	}
+	return nil, lastErr
 }
 
 func (r *hlsRun) key(ctx context.Context, k *hls.Key) ([]byte, error) {

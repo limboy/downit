@@ -30,6 +30,7 @@ type Options struct {
 // NewClient returns a client with the proxy and cookie file applied.
 func NewClient(o Options) (*http.Client, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns = 128
 	tr.MaxIdleConnsPerHost = 32
 	tr.ResponseHeaderTimeout = 30 * time.Second
 	if o.Proxy != "" {
@@ -53,9 +54,17 @@ func NewClient(o Options) (*http.Client, error) {
 type uaTransport struct{ http.RoundTripper }
 
 func (t uaTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	if r.Header.Get("User-Agent") == "" {
+	if r.Header.Get("User-Agent") == "" || r.Header.Get("Accept") == "" || r.Header.Get("Accept-Language") == "" {
 		r = r.Clone(r.Context())
-		r.Header.Set("User-Agent", UserAgent)
+		if r.Header.Get("User-Agent") == "" {
+			r.Header.Set("User-Agent", UserAgent)
+		}
+		if r.Header.Get("Accept") == "" {
+			r.Header.Set("Accept", "*/*")
+		}
+		if r.Header.Get("Accept-Language") == "" {
+			r.Header.Set("Accept-Language", "en-US,en;q=0.9")
+		}
 	}
 	return t.RoundTripper.RoundTrip(r)
 }

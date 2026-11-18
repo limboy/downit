@@ -57,7 +57,9 @@ type item struct {
 	path     string
 	thumbURL string
 	thumb    *ui.Bitmap
+	thumbRef string // page to send as Referer when fetching the cover
 	asked    bool // thumbnail requested
+	titled   bool // title came from the page, not the file
 	status   status
 	stage    string
 	errMsg   string
@@ -119,6 +121,7 @@ type App struct {
 	sem         chan struct{}
 	semSize     int
 	thumbs      map[string]*ui.Bitmap
+	thumbAsk    map[string]bool
 	toasts      []string
 	clipOffer   string
 	lastClip    string
@@ -144,6 +147,8 @@ type App struct {
 	browserCanBack    bool
 	browserCanForward bool
 	detectedStreams   []detectedStream
+	browserPoster     string
+	browserSite       string
 	streamMeta        map[string]*streamInfo
 	streamDrawer      bool
 	sitesMenu         bool
@@ -791,8 +796,13 @@ func (a *App) apply(jobID int64, e dui.Event) {
 	}
 	switch e.Kind {
 	case "info":
-		it.title, it.site, it.quality, it.path, it.live, it.note = e.Title, e.Site, e.Quality, e.Path, e.Live, e.Note
-		it.thumbURL = e.Thumbnail
+		if !it.titled {
+			it.title = e.Title
+		}
+		it.site, it.quality, it.path, it.live, it.note = e.Site, e.Quality, e.Path, e.Live, e.Note
+		if e.Thumbnail != "" {
+			it.thumbURL = e.Thumbnail
+		}
 		it.status = stDownloading
 	case "progress":
 		if !it.live || it.job == nil || !it.job.stopped.Load() {
@@ -804,7 +814,7 @@ func (a *App) apply(jobID int64, e dui.Event) {
 		it.status, it.stage = stProcessing, e.Stage
 	case "done":
 		it.status, it.path, it.size, it.skipped = stDone, e.Path, e.Size, e.Skipped
-		if e.Title != "" {
+		if e.Title != "" && !it.titled {
 			it.title = e.Title
 		}
 		if e.Quality != "" {
@@ -815,7 +825,7 @@ func (a *App) apply(jobID int64, e dui.Event) {
 		a.notifyDone(it)
 	case "error":
 		it.status, it.errMsg = stFailed, e.Error
-		if e.Title != "" {
+		if e.Title != "" && !it.titled {
 			it.title = e.Title
 		}
 		delete(a.byTask, k)
@@ -862,10 +872,17 @@ func (a *App) wantThumb(it *item) {
 		return
 	}
 	u := it.thumbURL
-	go func() {
-		data, err := a.client.get(u)
+	ref := it.thumbRef
+	fetch := func(withRef bool) bool {
+		var data []byte
+		var err error
+		if withRef {
+			data, err = a.client.getWithReferer(u, ref)
+		} else {
+			data, err = a.client.get(u)
+		}
 		if err != nil {
-			return
+			return false
 		}
 		a.update(func() {
 			b, err := ui.DecodeBitmap(data)
@@ -879,6 +896,16 @@ func (a *App) wantThumb(it *item) {
 				}
 			}
 		})
+		return true
+	}
+	go func() {
+		if fetch(false) {
+			return
+		}
+		// Some covers open only with their page as the Referer.
+		if ref != "" {
+			fetch(true)
+		}
 	}()
 }
 

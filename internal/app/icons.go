@@ -16,6 +16,7 @@ var (
 	icSubs     = icon(`<path d="M5 11a8 8 0 0 1 8 8"/><path d="M5 5a14 14 0 0 1 14 14"/><circle cx="6" cy="18" r="1.5"/>`)
 	icSettings = icon(`<path d="M4 6h9"/><path d="M19 6h1"/><path d="M4 12h3"/><path d="M13 12h7"/><path d="M4 18h11"/><path d="M19 18h1"/><circle cx="16" cy="6" r="2.5"/><circle cx="10" cy="12" r="2.5"/><circle cx="17" cy="18" r="2.5"/>`)
 	icStop     = icon(`<rect x="7" y="7" width="10" height="10" rx="1.5"/>`)
+	icPause    = icon(`<path d="M9 6.5v11"/><path d="M15 6.5v11"/>`)
 	icFolder   = icon(`<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>`)
 	icRetry    = icon(`<path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v5h-5"/>`)
 	icClose    = icon(`<path d="M7 7l10 10"/><path d="M17 7L7 17"/>`)

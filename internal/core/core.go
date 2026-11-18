@@ -47,6 +47,7 @@ type Options struct {
 	Force          bool
 	MediaServer    bool
 	Headers        map[string]string
+	Thumbnail      string // a cover the caller knows, when the link names none
 	NoLive         bool   // MCP: live streams don't record
 	Source         string // cli | subs | mcp | app
 	MaxItems       int    // 0 = no limit

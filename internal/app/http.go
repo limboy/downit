@@ -24,3 +24,13 @@ func (h *httpClient) get(u string) ([]byte, error) {
 	b, _, err := netx.Get(context.Background(), h.c, u, nil, 8<<20)
 	return b, err
 }
+
+// getWithReferer fetches u, sending ref as the Referer when set.
+func (h *httpClient) getWithReferer(u, ref string) ([]byte, error) {
+	var headers map[string]string
+	if ref != "" {
+		headers = map[string]string{"Referer": ref}
+	}
+	b, _, err := netx.Get(context.Background(), h.c, u, headers, 8<<20)
+	return b, err
+}

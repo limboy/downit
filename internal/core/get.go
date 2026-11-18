@@ -111,12 +111,22 @@ func (r *Runner) download(ctx context.Context, task int, t Target, m *media.Medi
 			if fi != nil {
 				size = fi.Size()
 			}
-			r.Rep.Emit(ui.Event{Kind: "done", Task: task, URL: t.URL, Title: m.Title, Path: skipped, Size: size, Skipped: true})
-			return Result{URL: t.URL, Title: m.Title, Path: skipped, Size: size, Skipped: true}, nil
+			// What the caller knows — the page's title and cover — belongs to
+			// the file that is already there, not just to this attempt.
+			title := m.Title
+			if r.O.Thumbnail != "" || title != "" {
+				_ = store.TouchDownload(skipped, title, r.O.Thumbnail)
+			}
+			r.Rep.Emit(ui.Event{Kind: "done", Task: task, URL: t.URL, Title: title, Path: skipped, Size: size, Skipped: true, Thumbnail: r.O.Thumbnail})
+			return Result{URL: t.URL, Title: title, Path: skipped, Size: size, Skipped: true}, nil
 		}
 	}
 
-	r.Rep.Emit(ui.Event{Kind: "info", Task: task, URL: t.URL, Title: m.Title, Site: m.Site, Quality: sel.Quality, Ext: target, Path: final, Live: m.IsLive, Note: note, Thumbnail: m.Thumbnail})
+	thumb := m.Thumbnail
+	if thumb == "" {
+		thumb = r.O.Thumbnail
+	}
+	r.Rep.Emit(ui.Event{Kind: "info", Task: task, URL: t.URL, Title: m.Title, Site: m.Site, Quality: sel.Quality, Ext: target, Path: final, Live: m.IsLive, Note: note, Thumbnail: thumb})
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return Result{}, err
 	}
@@ -169,7 +179,7 @@ func (r *Runner) download(ctx context.Context, task int, t Target, m *media.Medi
 		return Result{}, err
 	}
 	secs := time.Since(began).Seconds()
-	_ = store.AddDownload(store.Download{ID: m.ID, URL: t.URL, Title: m.Title, Site: m.Site, Author: m.Author, Quality: sel.Quality, Thumb: m.Thumbnail,
+	_ = store.AddDownload(store.Download{ID: m.ID, URL: t.URL, Title: m.Title, Site: m.Site, Author: m.Author, Quality: sel.Quality, Thumb: thumb,
 		Path: path, Size: fi.Size(), Seconds: secs, Status: "done", Source: r.O.Source, Partial: r.partial()})
 	if stoppedLive {
 		r.Rep.Emit(ui.Event{Kind: "stopped", Task: task, URL: t.URL, Title: m.Title, Path: path, Size: fi.Size()})

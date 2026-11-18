@@ -82,7 +82,7 @@ func Defaults() Settings {
 		Sponsors:       "keep",
 		SubFormat:      "srt",
 		Downloads:      2,
-		Connections:    4,
+		Connections:    8,
 		BrowserCookies: true,
 		OfferClipboard: true,
 		KeepAwake:      true,

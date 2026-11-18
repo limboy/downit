@@ -100,6 +100,34 @@ func AddDownload(d Download) error {
 	return config.WriteJSON(config.File("library.json"), all)
 }
 
+// TouchDownload updates the title, thumb and URL of a done record whose
+// file is path, keeping its other fields; a download skipped because the
+// file is already there can still teach the list what the file is.
+func TouchDownload(path, title, thumb string) error {
+	if path == "" {
+		return nil
+	}
+	unlock := lock("library")
+	defer unlock()
+	var all []Download
+	if err := read("library.json", &all); err != nil {
+		return err
+	}
+	for i := range all {
+		d := &all[i]
+		if d.Status == "done" && d.Path == path {
+			if title != "" {
+				d.Title = title
+			}
+			if thumb != "" {
+				d.Thumb = thumb
+			}
+			return config.WriteJSON(config.File("library.json"), all)
+		}
+	}
+	return nil
+}
+
 // ClearDownloads removes entries from the list; files stay. With onlyFailed
 // it removes just the failures.
 func ClearDownloads(onlyFailed bool) (int, error) {
