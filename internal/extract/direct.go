@@ -26,25 +26,26 @@ func Direct(ctx context.Context, x *Context, u *url.URL, title string) (*media.M
 		Extractor: "direct",
 		URL:       u.String(),
 		ID:        strings.TrimSuffix(name, path.Ext(name)),
+		Headers:   x.Headers,
 	}
 	if m.Title == "" {
 		m.Title = m.ID
 	}
 	ext := strings.ToLower(strings.TrimPrefix(path.Ext(u.Path), "."))
 	if ext == "m3u8" {
-		fs, live, err := HLSFormats(ctx, x.Client, u.String(), nil)
+		fs, live, err := HLSFormats(ctx, x.Client, u.String(), x.Headers)
 		if err != nil {
 			return nil, err
 		}
 		m.Formats, m.IsLive = fs, live
 		return m, nil
 	}
-	size, ctype, err := probe(ctx, x.Client, u.String(), nil)
+	size, ctype, err := probe(ctx, x.Client, u.String(), x.Headers)
 	if err != nil {
 		return nil, err
 	}
 	if strings.Contains(ctype, "mpegurl") {
-		fs, live, err := HLSFormats(ctx, x.Client, u.String(), nil)
+		fs, live, err := HLSFormats(ctx, x.Client, u.String(), x.Headers)
 		if err != nil {
 			return nil, err
 		}

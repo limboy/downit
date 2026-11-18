@@ -1,4 +1,6 @@
 bin/
+build/
+.mygo/
 *.part
 *.part.json
 *.part.d/

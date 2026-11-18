@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"mime"
 	"net/url"
@@ -15,7 +14,6 @@ import (
 
 	"downit/internal/config"
 	"downit/internal/download"
-	"downit/internal/extract"
 	"downit/internal/ff"
 	"downit/internal/media"
 	"downit/internal/naming"
@@ -108,7 +106,7 @@ func (r *Runner) download(ctx context.Context, task int, t Target, m *media.Medi
 		}
 	}
 
-	r.Rep.Emit(ui.Event{Kind: "info", Task: task, URL: t.URL, Title: m.Title, Site: m.Site, Quality: sel.Quality, Ext: target, Path: final, Live: m.IsLive, Note: note})
+	r.Rep.Emit(ui.Event{Kind: "info", Task: task, URL: t.URL, Title: m.Title, Site: m.Site, Quality: sel.Quality, Ext: target, Path: final, Live: m.IsLive, Note: note, Thumbnail: m.Thumbnail})
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return Result{}, err
 	}
@@ -161,7 +159,7 @@ func (r *Runner) download(ctx context.Context, task int, t Target, m *media.Medi
 		return Result{}, err
 	}
 	secs := time.Since(began).Seconds()
-	_ = store.AddDownload(store.Download{ID: m.ID, URL: t.URL, Title: m.Title, Site: m.Site, Author: m.Author, Quality: sel.Quality,
+	_ = store.AddDownload(store.Download{ID: m.ID, URL: t.URL, Title: m.Title, Site: m.Site, Author: m.Author, Quality: sel.Quality, Thumb: m.Thumbnail,
 		Path: path, Size: fi.Size(), Seconds: secs, Status: "done", Source: r.O.Source, Partial: r.partial()})
 	if stoppedLive {
 		r.Rep.Emit(ui.Event{Kind: "stopped", Task: task, URL: t.URL, Title: m.Title, Path: path, Size: fi.Size()})
@@ -249,38 +247,7 @@ func (r *Runner) conns() int {
 
 // fetch downloads the selected formats into temporary files beside stem.
 func (r *Runner) fetch(ctx context.Context, task int, m *media.Media, sel media.Selection, stem string) ([]part, error) {
-	delegate := false
-	for _, f := range sel.Formats {
-		if strings.HasPrefix(f.Protocol, "yt-dlp:") {
-			delegate = true
-		}
-	}
-	if !delegate {
-		parts, err := r.fetchNative(ctx, task, sel, stem)
-		if err == nil || ctx.Err() != nil || errors.Is(err, download.ErrDRM) {
-			return parts, err
-		}
-		if m.Extractor != "yt-dlp" || extract.YtDlpPath() == "" {
-			return nil, err
-		}
-		// The site refused Downit's own requests; let yt-dlp try with its
-		// site-specific handling.
-		for _, p := range parts {
-			cleanPart(p.path)
-		}
-	}
-	ids := make([]string, len(sel.Formats))
-	for i, f := range sel.Formats {
-		ids[i] = f.ID
-	}
-	p := &download.Progress{}
-	stop := r.watch(task, []*download.Progress{p})
-	path, err := download.YtDlp(ctx, r.X, m.URL, strings.Join(ids, "+"), stem+".ytdlp", r.ffmpeg, r.rate, r.conns(), p)
-	stop()
-	if err != nil {
-		return nil, err
-	}
-	return []part{{path: path, format: media.Format{Ext: extOf(path)}}}, nil
+	return r.fetchNative(ctx, task, sel, stem)
 }
 
 // removeTemps deletes the working files of one download (stem.f…, stem.step…).

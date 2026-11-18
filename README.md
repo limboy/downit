@@ -1,11 +1,14 @@
 # downit
 
-A command-line video and audio downloader modeled on [Downbit](https://downbit.app/docs/cli):
-one Go binary, the same commands and flags, JSON events for scripts and agents,
-and an MCP server.
+A desktop and command-line video and audio downloader modeled on [Downbit](https://downbit.app):
+one Go binary with its own native GUI (via [MyGo](https://github.com/egoist/mygo)),
+built-in WebKit browser, extractors, and download engine (no Python, no
+yt-dlp), JSON events for scripts and agents, and an MCP server.
 
 ```sh
-downit https://vimeo.com/76979871          # download, same as downit get
+downit                                     # open the GUI app
+downit browse https://vimeo.com            # open the built-in browser
+downit https://youtu.be/jNQXAC9IVRw        # download, same as downit get
 downit get -a <url>                        # audio only (M4A)
 downit get -q 720 -o ~/Movies <url>
 downit formats <url>                       # then: downit get -f 137+140 <url>
@@ -15,6 +18,7 @@ downit formats <url>                       # then: downit get -f 137+140 <url>
 
 ```sh
 make            # → bin/downit
+make app        # → build/Downit.app (macOS bundle via mygo)
 make install    # → ~/.local/bin/downit
 make test
 ```
@@ -25,21 +29,35 @@ Requires Go 1.27+ (see `go.mod`). Optional at runtime:
   removes sponsors and writes metadata. `downit ffmpeg install` fetches a build
   into Downit's folder, or it uses one on your `PATH`. Without it, Downit saves
   what sites send (e.g. `.ts` for HLS) and picks formats that need no joining.
-- **yt-dlp** is used, when installed, only to *read* sites Downit has no
-  extractor for (YouTube, Instagram, TikTok, X, Twitch, SoundCloud, …). Downit
-  then downloads the formats itself. Turn it off with `downit settings engine native`.
+
+## Sites
+
+Built in: **YouTube** (videos, Shorts, live, playlists, channels), **Vimeo**
+(including unlisted links), **X**, **TikTok**, **Twitch** (live, clips, VODs),
+**Kick**, **SoundCloud**, **Dailymotion**, **Streamable**, **Odysee**,
+**Bandcamp**, **Bilibili**, **Internet Archive**, **Bluesky**, **PeerTube**, plus
+direct media links, HLS playlists, and pages that show their video plainly
+(TED, Pinterest, Imgur and Loom work this way). `downit sites` lists them.
+
+Not supported signed out: Instagram, Facebook, Threads and Reddit show nothing
+to signed-out visitors from a plain HTTP client, and Rumble sits behind a
+browser check. DRM-protected media can't be downloaded; Vimeo applies DRM to
+many public videos for signed-out viewers. A Netscape cookie file
+(`--cookies FILE`, or `downit settings cookies FILE`) signs requests in.
 
 ## Commands
 
 | Command | |
 |---|---|
+| `downit` / `downit open` | open the desktop app window |
+| `downit browse [url]` | open the app's built-in browser |
 | `downit <url>…` / `downit get <url>…` | download one or more links |
 | `downit info <url>` | title, qualities, subtitles, playlist items |
 | `downit formats <url>` | formats a link offers, for `-f` |
 | `downit list` | downloads so far (`--failed`, `--clear`, `-n N`) |
 | `downit subs [add\|remove\|check]` | subscriptions to channels and playlists |
 | `downit settings [key [value]]` | show or change settings; `settings reset [key]` |
-| `downit sites` | built-in extractors, and whether yt-dlp is available |
+| `downit sites` | sites with their own extractors |
 | `downit ffmpeg [install\|remove]` | the FFmpeg that converts |
 | `downit mcp` | serve AI agents over MCP on stdio |
 
@@ -99,7 +117,7 @@ record; a download call takes up to 50 playlist items.
 `downit settings` lists everything: folder, file-name template, site/playlist
 folders, media-server layout, skip existing, video/audio, quality, prefer H.264,
 formats, metadata, thumbnails, file dates, sponsors, subtitles, downloads at once,
-connections per download, speed limit, proxy, browser sign-ins (via yt-dlp), engine.
+connections per download, speed limit, proxy, and a cookie file with your sign-ins.
 
 Settings, the library and subscriptions live in
 `~/Library/Application Support/Downit` (macOS), `%AppData%\Downit` (Windows) or
@@ -108,11 +126,12 @@ Settings, the library and subscriptions live in
 ## How it works
 
 ```
-cmd/downit        entry point
+cmd/downit        entry point (opens window with no args, or runs CLI)
+internal/app       MyGo native GUI: Downloads, Browser (WKWebView), Inspect, Subscriptions, Settings
 internal/cli       commands, flag parsing, terminal output
 internal/core      the get pipeline: pick formats → fetch → merge/cut/sponsors/convert/tag → file
-internal/extract   built-in extractors (direct, HLS, any page, Internet Archive, Bluesky, PeerTube) + yt-dlp bridge
-internal/download  multi-connection resumable HTTP, HLS (AES-128, fMP4, live), yt-dlp for odd protocols
+internal/extract   site extractors (YouTube, Vimeo, X, TikTok, Twitch, …), direct links, HLS, any page
+internal/download  multi-connection resumable HTTP, HLS (AES-128, fMP4, live)
 internal/hls       playlist parser
 internal/ff        FFmpeg operations and installer
 internal/sponsor   SponsorBlock
@@ -126,10 +145,8 @@ Downloads split files into ranges fetched over several connections and record
 finished chunks in `<file>.part.json`, so an interrupted download picks up where
 it stopped. DRM-protected media can't be downloaded.
 
-## Differences from Downbit
+## Desktop App Features
 
-Downbit is a desktop app with a CLI. This is just the CLI, so there's no app
-window: `downit open` and `downit browse` explain that and exit, and browser
-sign-ins come from a browser through yt-dlp (`downit settings browser chrome`)
-or a cookie file. Downbit's engine has its own extractors for every site; here,
-sites without a built-in extractor are read through yt-dlp.
+- **Downloads**: Paste links (or drop `.txt` files of links), inspect available formats/subtitles/playlist items (`Inspect` / `⌘I`), filter by status or search (`⌘F`), view full error details, and manage live recordings.
+- **Browser**: Built-in WebKit browser (`⌘2`) that intercepts media streams (`.m3u8`, `.mpd`, `.mp4`, audio) as you play them and syncs sign-in cookies (`browser-cookies.txt`) with your downloads.
+- **Subscriptions & Settings**: Follow channels/playlists with hourly background checks, and share all settings (`browser-cookies`, `keep-awake`, FFmpeg, formats, proxy, templates) with the CLI.

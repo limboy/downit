@@ -1,5 +1,5 @@
 // Package download fetches media: many connections at once, resumable,
-// HLS (including live), and yt-dlp for protocols it doesn't speak.
+// and HLS (including live).
 package download
 
 import (

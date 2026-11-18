@@ -20,6 +20,7 @@ type Download struct {
 	Site    string    `json:"site,omitempty"`
 	Author  string    `json:"author,omitempty"`
 	Quality string    `json:"quality,omitempty"`
+	Thumb   string    `json:"thumb,omitempty"`
 	Path    string    `json:"path,omitempty"`
 	Size    int64     `json:"size,omitempty"`
 	Seconds float64   `json:"seconds,omitempty"`
@@ -115,6 +116,27 @@ func ClearDownloads(onlyFailed bool) (int, error) {
 		}
 	}
 	n := len(all) - len(keep)
+	return n, config.WriteJSON(config.File("library.json"), keep)
+}
+
+// RemoveWhere removes the library entries fn picks; files stay.
+func RemoveWhere(fn func(Download) bool) (int, error) {
+	unlock := lock("library")
+	defer unlock()
+	var all []Download
+	if err := read("library.json", &all); err != nil {
+		return 0, err
+	}
+	keep := all[:0]
+	for _, d := range all {
+		if !fn(d) {
+			keep = append(keep, d)
+		}
+	}
+	n := len(all) - len(keep)
+	if n == 0 {
+		return 0, nil
+	}
 	return n, config.WriteJSON(config.File("library.json"), keep)
 }
 

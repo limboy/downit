@@ -17,23 +17,23 @@ import (
 // Context carries what extractors need.
 type Context struct {
 	Client     *http.Client
-	CookieFile string // Netscape cookie file, also handed to yt-dlp
+	CookieFile string // Netscape cookie file
 	NoCookies  bool
-	Browser    string // yt-dlp --cookies-from-browser
 	Proxy      string
-	Native     bool // never use yt-dlp
+	Headers    map[string]string
 }
 
 // Site is a built-in extractor.
 type Site struct {
 	Name    string
 	Reads   string
+	Loose   bool // Match may pick up other sites' links; fall back to the generic reader
 	Match   func(u *url.URL) bool
 	Extract func(ctx context.Context, x *Context, u *url.URL) (*media.Media, error)
 }
 
 // Sites are the extractors written into Downit itself.
-var Sites = []Site{archiveSite, blueskySite, peertubeSite}
+var Sites = []Site{youtubeSite, vimeoSite, xSite, tiktokSite, twitchSite, kickSite, soundcloudSite, dailymotionSite, streamableSite, odyseeSite, bandcampSite, bilibiliSite, archiveSite, blueskySite, peertubeSite}
 
 // ErrNoMedia means nothing downloadable was found.
 var ErrNoMedia = errors.New("no video or audio found at this link")
@@ -56,7 +56,13 @@ func Extract(ctx context.Context, x *Context, raw string) (*media.Media, error) 
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		firstErr = fmt.Errorf("%s: %w", s.Name, err)
+		if !strings.HasPrefix(err.Error(), s.Name) {
+			err = fmt.Errorf("%s: %w", s.Name, err)
+		}
+		if !s.Loose {
+			return nil, err // the site's own extractor knows best
+		}
+		firstErr = err
 	}
 	if ext := strings.ToLower(strings.TrimPrefix(path.Ext(u.Path), ".")); media.MediaExts[ext] {
 		m, err := Direct(ctx, x, u, "")
@@ -65,26 +71,6 @@ func Extract(ctx context.Context, x *Context, raw string) (*media.Media, error) 
 		}
 		if firstErr == nil {
 			firstErr = err
-		}
-	}
-	if !x.Native && YtDlpPath() != "" {
-		m, err := YtDlp(ctx, x, u.String())
-		if err == nil {
-			return finish(m, u), nil
-		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		var ue *UnsupportedError
-		if !errors.As(err, &ue) {
-			if firstErr == nil {
-				firstErr = err
-			}
-			// Fall through to the generic reader: it may still find a plain video.
-			if gm, gerr := Generic(ctx, x, u); gerr == nil {
-				return finish(gm, u), nil
-			}
-			return nil, firstErr
 		}
 	}
 	m, err := Generic(ctx, x, u)
@@ -140,5 +126,12 @@ func SiteName(host string) string {
 	if name == "" {
 		return host
 	}
+	if pretty, ok := knownNames[name]; ok {
+		return pretty
+	}
 	return strings.ToUpper(name[:1]) + name[1:]
 }
+
+var knownNames = map[string]string{"ted": "TED", "vk": "VK", "vkvideo": "VK", "youtube": "YouTube", "tiktok": "TikTok", "soundcloud": "SoundCloud",
+	"twitter": "X", "x": "X", "bilibili": "Bilibili", "peertube": "PeerTube", "archive": "Internet Archive", "dailymotion": "Dailymotion",
+	"facebook": "Facebook", "instagram": "Instagram", "redd": "Reddit", "reddit": "Reddit", "imgur": "Imgur", "loom": "Loom", "tumblr": "Tumblr"}

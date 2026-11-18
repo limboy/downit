@@ -33,7 +33,10 @@ const (
 const mainHelp = `Downit downloads video and audio from the web.
 
 Usage:
-  downit <url>...                  download, same as downit get <url>
+  downit                            open the app
+  downit open                       open the app window
+  downit browse [url]               open the app's built-in browser
+  downit <url>...                   download, same as downit get <url>
   downit get <url>...              download one or more links
   downit info <url>                title, formats, playlist items
   downit formats <url>             the formats a link offers, to choose with -f
@@ -47,7 +50,7 @@ Usage:
 Every command takes --json. Run downit <command> --help for its flags.
 
 Examples:
-  downit https://vimeo.com/76979871
+  downit https://youtu.be/jNQXAC9IVRw
   downit get -a <url>                  audio only
   downit get -q 720 -o ~/Movies <url>
   downit formats <url>                 then: downit get -f 137+140 <url>
@@ -95,7 +98,7 @@ func Main(args []string) int {
 	case "mcp":
 		err = cmdMCP(ctx, rest)
 	case "open", "browse":
-		err = usageErr("`downit %s` would need an app window, and downit is command-line only; use `downit get`", cmd)
+		err = usageErr("usage: downit %s [url]", cmd)
 	default:
 		if strings.Contains(cmd, "://") || strings.HasPrefix(cmd, "-") {
 			return cmdGet(ctx, discard, args)
@@ -209,7 +212,7 @@ func cmdGet(ctx context.Context, discard <-chan struct{}, args []string) int {
 	sRemove := f.str("", "sponsors-remove", "CATS", "cut SponsorBlock segments: default, all, or sponsor,intro,…")
 	sMark := f.str("", "sponsors-mark", "CATS", "mark SponsorBlock segments as chapters instead")
 	name := f.str("", "name", "TEMPLATE", "file name: {title} {site} {author} {quality} {date} {id}")
-	cookies := f.str("", "cookies", "FILE", "use a Netscape cookie file instead of your sign-ins")
+	cookies := f.str("", "cookies", "FILE", "use this Netscape cookie file (default: settings cookies)")
 	noCookies := f.boolean("", "no-cookies", "use no cookies at all")
 	rate := f.str("", "rate", "2M", "speed limit")
 	proxy := f.str("", "proxy", "URL", "proxy, e.g. socks5://127.0.0.1:1080")

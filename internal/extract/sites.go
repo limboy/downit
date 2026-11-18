@@ -298,6 +298,7 @@ var rePeerTube = regexp.MustCompile(`^/(?:w|videos/watch|videos/embed)/([0-9A-Za
 var peertubeSite = Site{
 	Name:  "PeerTube",
 	Reads: "videos and live streams on any instance",
+	Loose: true,
 	Match: func(u *url.URL) bool { return rePeerTube.MatchString(u.Path) },
 	Extract: func(ctx context.Context, x *Context, u *url.URL) (*media.Media, error) {
 		id := rePeerTube.FindStringSubmatch(u.Path)[1]

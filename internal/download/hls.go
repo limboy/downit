@@ -317,6 +317,9 @@ func appendFile(w io.Writer, p string) error {
 	return err
 }
 
+// liveEdgeSegments is how many recent segments a recording starts with.
+const liveEdgeSegments = 3
+
 // live records new segments as they appear until the stream ends or ctx ends.
 func (r *hlsRun) live(ctx context.Context, pl *hls.Media) (bool, error) {
 	r.j.Progress.Live.Store(true)
@@ -331,6 +334,11 @@ func (r *hlsRun) live(ctx context.Context, pl *hls.Media) (bool, error) {
 	os.RemoveAll(r.dir)
 	if err := os.MkdirAll(r.dir, 0o755); err != nil {
 		return false, err
+	}
+	// Start at the live edge: streams with a rewind window list hours of
+	// earlier segments, which a recording that starts now shouldn't include.
+	if n := len(pl.Segments); n > liveEdgeSegments {
+		lastSeq = pl.Segments[n-liveEdgeSegments-1].Seq
 	}
 	for {
 		for _, s := range pl.Segments {

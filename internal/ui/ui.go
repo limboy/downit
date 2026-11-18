@@ -28,6 +28,7 @@ type Event struct {
 	Stage       string
 	Error       string
 	Note        string
+	Thumbnail   string  // picture of the item, on info events
 	Fraction    float64 // -1 when unknown
 	Downloaded  int64
 	Total       int64

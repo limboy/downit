@@ -21,7 +21,7 @@ type Format struct {
 	ABR      float64           `json:"abr,omitempty"`
 	Size     int64             `json:"size,omitempty"`
 	URL      string            `json:"-"`
-	Protocol string            `json:"protocol"` // https | m3u8 | other (handed to yt-dlp)
+	Protocol string            `json:"protocol"` // https | m3u8
 	Headers  map[string]string `json:"-"`
 	Note     string            `json:"note,omitempty"`
 	Lang     string            `json:"lang,omitempty"`

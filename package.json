@@ -1,0 +1,9 @@
+{
+  "name": "downit",
+  "private": true,
+  "scripts": {
+    "dev": "go tool mygo dev",
+    "build": "go tool mygo build",
+    "test": "go tool mygo vet . && go test ./..."
+  }
+}

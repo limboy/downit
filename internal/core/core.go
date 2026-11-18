@@ -43,8 +43,9 @@ type Options struct {
 	Proxy          string
 	Force          bool
 	MediaServer    bool
+	Headers        map[string]string
 	NoLive         bool   // MCP: live streams don't record
-	Source         string // cli | subs | mcp
+	Source         string // cli | subs | mcp | app
 	MaxItems       int    // 0 = no limit
 	PublicOnly     bool   // refuse links to this computer or network
 }
@@ -178,6 +179,19 @@ func New(s *config.Settings, o Options, rep ui.Reporter) (*Runner, error) {
 		proxy = s.Proxy
 	}
 	cookieFile := o.CookieFile
+	if cookieFile == "" {
+		cookieFile = config.ExpandHome(s.Cookies)
+		if cookieFile != "" {
+			if _, err := os.Stat(cookieFile); err != nil {
+				return nil, usagef("settings cookies: %v", err)
+			}
+		} else if s.BrowserCookies {
+			bc := config.File("browser-cookies.txt")
+			if _, err := os.Stat(bc); err == nil {
+				cookieFile = bc
+			}
+		}
+	}
 	if o.NoCookies {
 		cookieFile = ""
 	}
@@ -185,11 +199,7 @@ func New(s *config.Settings, o Options, rep ui.Reporter) (*Runner, error) {
 	if err != nil {
 		return nil, usagef("%v", err)
 	}
-	browser := s.Browser
-	if o.NoCookies || cookieFile != "" {
-		browser = ""
-	}
-	r.X = &extract.Context{Client: r.Client, CookieFile: cookieFile, NoCookies: o.NoCookies, Browser: browser, Proxy: proxy, Native: s.Engine == "native"}
+	r.X = &extract.Context{Client: r.Client, CookieFile: cookieFile, NoCookies: o.NoCookies, Proxy: proxy, Headers: o.Headers}
 	r.ffmpeg = ff.Path()
 	if r.ffmpeg == "" {
 		if o.To != "" {
@@ -208,6 +218,14 @@ func New(s *config.Settings, o Options, rep ui.Reporter) (*Runner, error) {
 	}
 	r.sem = make(chan struct{}, n)
 	return r, nil
+}
+
+// ShareLimit makes this runner count against a limit of downloads at once
+// shared with other runners, as the app's queue does.
+func (r *Runner) ShareLimit(sem chan struct{}) {
+	if sem != nil {
+		r.sem = sem
+	}
 }
 
 // FFmpeg returns the FFmpeg in use, "" if none.

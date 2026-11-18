@@ -59,27 +59,31 @@ type Settings struct {
 	Connections     int    `json:"connections" desc:"Connections per download" min:"1" max:"32"`
 	Rate            string `json:"rate" desc:"Speed limit for all downloads, e.g. 2M or 500K (empty: none)"`
 	Proxy           string `json:"proxy" desc:"Proxy URL, e.g. socks5://127.0.0.1:1080 (empty: system proxy)"`
-	Browser         string `json:"browser" desc:"Use this browser's sign-ins via yt-dlp (chrome, firefox, safari, edge, brave…)"`
-	Engine          string `json:"engine" desc:"auto uses yt-dlp for sites without a built-in extractor; native never does" values:"auto,native"`
+	Cookies         string `json:"cookies" desc:"A Netscape cookie file with your sign-ins, used unless --cookies or --no-cookies (empty: none)"`
+	BrowserCookies  bool   `json:"browser-cookies" desc:"Use sign-in cookies from Downit's built-in browser when no cookie file is set"`
+	OfferClipboard  bool   `json:"offer-clipboard" desc:"Offer links copied to the clipboard when returning to the app"`
+	KeepAwake       bool   `json:"keep-awake" desc:"Keep the computer awake while downloads are running"`
 }
 
 // Defaults returns the settings a fresh install starts with.
 func Defaults() Settings {
 	home, _ := os.UserHomeDir()
 	return Settings{
-		Folder:       filepath.Join(home, "Downloads"),
-		Name:         "{title}",
-		SkipExisting: true,
-		DownloadAs:   "video",
-		Quality:      "best",
-		VideoFormat:  "mp4",
-		AudioFormat:  "m4a",
-		Metadata:     true,
-		DateFiles:    true,
-		Sponsors:     "keep",
-		Downloads:    2,
-		Connections:  4,
-		Engine:       "auto",
+		Folder:         filepath.Join(home, "Downloads"),
+		Name:           "{title}",
+		SkipExisting:   true,
+		DownloadAs:     "video",
+		Quality:        "best",
+		VideoFormat:    "mp4",
+		AudioFormat:    "m4a",
+		Metadata:       true,
+		DateFiles:      true,
+		Sponsors:       "keep",
+		Downloads:      2,
+		Connections:    4,
+		BrowserCookies: true,
+		OfferClipboard: true,
+		KeepAwake:      true,
 	}
 }
 

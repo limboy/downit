@@ -60,8 +60,8 @@ func (t uaTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return t.RoundTripper.RoundTrip(r)
 }
 
-// LoadCookies reads a Netscape cookie file (the format browsers export and
-// yt-dlp uses).
+// LoadCookies reads a Netscape cookie file (the format browser extensions
+// such as "Get cookies.txt" export).
 func LoadCookies(path string) (http.CookieJar, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -244,6 +244,56 @@ func Get(ctx context.Context, c *http.Client, u string, headers map[string]strin
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	return b, resp, err
+}
+
+// Cookie is one HTTP cookie for SaveCookies.
+type Cookie struct {
+	Domain   string
+	Path     string
+	Secure   bool
+	HTTPOnly bool
+	Expires  time.Time
+	Name     string
+	Value    string
+}
+
+// SaveCookies writes cookies in Netscape cookies.txt format atomically.
+func SaveCookies(path string, cookies []Cookie) error {
+	var b strings.Builder
+	b.WriteString("# Netscape HTTP Cookie File\n")
+	for _, c := range cookies {
+		if c.Domain == "" || c.Name == "" {
+			continue
+		}
+		p := c.Path
+		if p == "" {
+			p = "/"
+		}
+		flag := "FALSE"
+		if strings.HasPrefix(c.Domain, ".") {
+			flag = "TRUE"
+		}
+		sec := "FALSE"
+		if c.Secure {
+			sec = "TRUE"
+		}
+		exp := int64(0)
+		if !c.Expires.IsZero() {
+			exp = c.Expires.Unix()
+		}
+		if c.HTTPOnly {
+			b.WriteString("#HttpOnly_")
+		}
+		// Strip tabs/newlines so the line stays valid Netscape format.
+		val := strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(c.Value)
+		name := strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(c.Name)
+		fmt.Fprintf(&b, "%s\t%s\t%s\t%s\t%d\t%s\t%s\n", c.Domain, flag, p, sec, exp, name, val)
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // CheckPublic refuses URLs that point at this computer or the local network.

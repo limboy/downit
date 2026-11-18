@@ -38,7 +38,7 @@ func attrs(tag string) map[string]string {
 
 // Generic reads an ordinary web page for a video it shows plainly.
 func Generic(ctx context.Context, x *Context, u *url.URL) (*media.Media, error) {
-	body, resp, err := netx.Get(ctx, x.Client, u.String(), nil, 6<<20)
+	body, resp, err := netx.Get(ctx, x.Client, u.String(), x.Headers, 6<<20)
 	if err != nil {
 		return nil, err
 	}

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
@@ -269,9 +268,6 @@ func cmdFormats(ctx context.Context, args []string) error {
 			tbr = fmt.Sprintf("%dk", int(x.TBR+0.5))
 		}
 		proto := x.Protocol
-		if strings.HasPrefix(proto, "yt-dlp:") {
-			proto = strings.TrimPrefix(proto, "yt-dlp:")
-		}
 		note := strings.TrimSpace(strings.Join([]string{x.Lang, x.Note}, " "))
 		rows = append(rows, []string{x.ID, x.Ext, x.Resolution(), fps, vc, ac, size, tbr, proto, note})
 	}
@@ -450,57 +446,34 @@ Settings are kept in ` + config.Dir() + "\n"
 
 // ---- sites ---------------------------------------------------------------------------------
 
-var ytdlpSites = []string{"YouTube", "Instagram", "Facebook", "X", "Threads", "TikTok", "Reddit", "Tumblr", "Pinterest",
-	"Imgur", "Vimeo", "Dailymotion", "Twitch", "Kick", "Rumble", "Odysee", "VK", "Bilibili", "Douyin", "Xiaohongshu",
-	"Weibo", "Kuaishou", "Loom", "TED", "SoundCloud", "Mixcloud", "Bandcamp", "Streamable", "and about 1,800 more"}
-
 func cmdSites(args []string) error {
 	f := newFlags()
 	jsonOut := f.boolean("", "json", "print JSON")
 	if err := helpOr(f, args, "Usage: downit sites\n\nSites with their own extractors.\n"); err != nil {
 		return err
 	}
-	yt := extract.YtDlpPath()
-	ytVer := ""
-	if yt != "" {
-		if out, err := exec.Command(yt, "--version").Output(); err == nil {
-			ytVer = strings.TrimSpace(string(out))
-		}
+	type row struct {
+		Site  string `json:"site"`
+		Reads string `json:"reads"`
 	}
-	s, _ := config.Load()
-	native := s != nil && s.Engine == "native"
-	if *jsonOut {
-		var built []map[string]string
-		for _, x := range extract.Sites {
-			built = append(built, map[string]string{"site": x.Name, "reads": x.Reads})
-		}
-		built = append(built,
-			map[string]string{"site": "Direct links", "reads": "links to media files and HLS playlists (.m3u8), live included"},
-			map[string]string{"site": "Any page", "reads": "pages that show their video plainly"})
-		return printJSON(map[string]any{"builtIn": built, "ytdlp": map[string]any{"path": yt, "version": ytVer, "enabled": yt != "" && !native}})
-	}
-	fmt.Println(bold("Built in"))
-	rows := [][]string{}
+	var rows []row
 	for _, x := range extract.Sites {
-		rows = append(rows, []string{"  " + x.Name, dim(x.Reads)})
+		rows = append(rows, row{x.Name, x.Reads})
 	}
-	rows = append(rows, []string{"  Direct links", dim("links to media files and HLS playlists (.m3u8), live included")})
-	rows = append(rows, []string{"  Any page", dim("pages that show their video plainly")})
+	rows = append(rows,
+		row{"Direct links", "links to media files and HLS playlists (.m3u8), live included"},
+		row{"Any page", "pages that show their video plainly"})
+	if *jsonOut {
+		return printJSON(rows)
+	}
+	w := 0
 	for _, r := range rows {
-		fmt.Printf("%s  %s\n", ui.PadRight(r[0], 20), r[1])
+		if n := ui.Width(r.Site); n > w {
+			w = n
+		}
 	}
-	fmt.Println()
-	switch {
-	case yt == "":
-		fmt.Println(bold("Through yt-dlp") + dim(" — not installed"))
-		fmt.Println("  Install yt-dlp (e.g. brew install yt-dlp, or pipx install yt-dlp) and Downit uses it for")
-		fmt.Println("  " + strings.Join(ytdlpSites, ", ") + ".")
-	case native:
-		fmt.Printf("%s %s\n", bold("Through yt-dlp"), dim("— off (settings engine native)"))
-	default:
-		fmt.Printf("%s %s\n", bold("Through yt-dlp"), dim("— "+ytVer+" at "+yt))
-		fmt.Println("  " + strings.Join(ytdlpSites, ", ") + ".")
-		fmt.Println(dim("  Downit asks yt-dlp what a link offers, then downloads it itself."))
+	for _, r := range rows {
+		fmt.Printf("%s  %s\n", ui.PadRight(r.Site, w), dim(r.Reads))
 	}
 	fmt.Println(dim("\nDRM-protected media (Netflix, Disney+, Spotify and the like) can't be downloaded."))
 	return nil
