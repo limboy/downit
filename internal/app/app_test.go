@@ -40,10 +40,10 @@ func TestPages(t *testing.T) {
 		tt.Frame()
 	}
 	a.page = "browser"
-	a.detectedStreams = []detectedStream{{URL: "https://cdn.example.com/master.m3u8", Kind: "hls"}}
+	a.detectedStreams = []detectedStream{{URL: "https://cdn.example.com/master.m3u8", Kind: "hls", Duration: 7883}}
 	a.streamDrawer = true
 	tt.Frame()
-	if !tt.HasText("Detected Media (1)") || !tt.HasText("master.m3u8") {
+	if !tt.HasText("Detected Media (1)") || !tt.HasText("master.m3u8") || !tt.HasText("02:11:23") {
 		t.Errorf("browser texts %q", tt.Texts())
 	}
 	a.page = "settings"
@@ -105,6 +105,18 @@ func TestRowsFollowEvents(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("Download Failed") || !tt.HasText("Copy Error") {
 		t.Errorf("error modal missing: %q", tt.Texts())
+	}
+	a.errOpen = false
+	a.filterMode = 0
+
+	// Paused download preserves and shows its progress percentage.
+	a.apply(1, dui.Event{Kind: "start", Task: 3, URL: "https://example.com/3"})
+	a.apply(1, dui.Event{Kind: "info", Task: 3, Title: "Paused Clip", Site: "YouTube", Quality: "1080p", Path: "/tmp/Paused Clip.mp4"})
+	a.apply(1, dui.Event{Kind: "progress", Task: 3, Fraction: 0.42, Downloaded: 42e6, Total: 100e6, Speed: 1e6, ETA: 58})
+	a.apply(1, dui.Event{Kind: "stopped", Task: 3, URL: "https://example.com/3"})
+	tt.Frame()
+	if !tt.HasText("Paused at 42%") {
+		t.Errorf("paused progress missing: %q", tt.Texts())
 	}
 }
 
@@ -212,5 +224,20 @@ func TestHelpers(t *testing.T) {
 	}
 	if u := normalizeBrowserURL("live jazz concert"); !strings.HasPrefix(u, "https://duckduckgo.com/?q=") {
 		t.Errorf("normalize search: %q", u)
+	}
+	if got := formatStreamDuration(7883); got != "02:11:23" {
+		t.Errorf("formatStreamDuration: %q", got)
+	}
+	if got := formatStreamDuration(95); got != "00:01:35" {
+		t.Errorf("formatStreamDuration 95: %q", got)
+	}
+	// Minimal v0 mvhd box (108 bytes): timescale=1000, duration=7883000 -> 7883s.
+	mvhd := make([]byte, 108)
+	mvhd[3] = 108
+	copy(mvhd[4:8], "mvhd")
+	mvhd[20], mvhd[21], mvhd[22], mvhd[23] = 0, 0, 0x03, 0xe8 // 1000
+	mvhd[24], mvhd[25], mvhd[26], mvhd[27] = 0x00, 0x78, 0x48, 0x78 // 7882872
+	if d := parseMVHDDuration(mvhd); int(d+0.5) != 7883 {
+		t.Errorf("parseMVHDDuration: %v", d)
 	}
 }

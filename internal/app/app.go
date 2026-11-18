@@ -144,6 +144,7 @@ type App struct {
 	browserCanBack    bool
 	browserCanForward bool
 	detectedStreams   []detectedStream
+	streamMeta        map[string]*streamInfo
 	streamDrawer      bool
 	sitesMenu         bool
 	cookieMenu        bool
@@ -190,6 +191,7 @@ func Run(opts LaunchOptions) error {
 		subLangs:     s.Subs,
 		byTask:       map[[2]int64]*item{},
 		thumbs:       map[string]*ui.Bitmap{},
+		streamMeta:   map[string]*streamInfo{},
 		browserURL:   opts.BrowseURL,
 		browserInput: opts.BrowseURL,
 		lastBadge:    -1,

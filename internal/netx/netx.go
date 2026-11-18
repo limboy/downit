@@ -87,7 +87,8 @@ func LoadCookies(path string) (http.CookieJar, error) {
 		}
 		domain := p[0]
 		exp, _ := strconv.ParseInt(p[4], 10, 64)
-		c := &http.Cookie{Name: p[5], Value: p[6], Path: p[2], Secure: strings.EqualFold(p[3], "TRUE"), HttpOnly: httpOnly}
+		val := strings.ReplaceAll(p[6], `"`, "")
+		c := &http.Cookie{Name: p[5], Value: val, Path: p[2], Secure: strings.EqualFold(p[3], "TRUE"), HttpOnly: httpOnly}
 		if exp > 0 {
 			c.Expires = time.Unix(exp, 0)
 		}

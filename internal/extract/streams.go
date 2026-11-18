@@ -2,12 +2,16 @@ package extract
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"path"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -166,7 +170,15 @@ func extractBilibili(ctx context.Context, x *Context, u *url.URL) (*media.Media,
 		jar.SetCookies(home, x.Client.Jar.Cookies(home))
 	}
 	if _, _, err := netx.Get(ctx, &client, "https://www.bilibili.com/", nil, 2<<20); err != nil {
-		return nil, err
+		var se *netx.StatusError
+		if asStatusErr(err, &se) && se.Code == 412 {
+			cleanJar, _ := cookiejar.New(nil)
+			client.Jar = cleanJar
+			_, _, err = netx.Get(ctx, &client, "https://www.bilibili.com/", nil, 2<<20)
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	if u.Hostname() == "b23.tv" { // short link
 		req, _ := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
@@ -181,7 +193,11 @@ func extractBilibili(ctx context.Context, x *Context, u *url.URL) (*media.Media,
 	if m == nil {
 		return nil, ErrNoMedia
 	}
-	ref := map[string]string{"Referer": "https://www.bilibili.com/"}
+	ref := map[string]string{
+		"Referer": "https://www.bilibili.com/",
+		"Origin":  "https://www.bilibili.com",
+	}
+	biliEnsureBuvid(ctx, &client, home, ref)
 	q := "bvid=" + m[1]
 	if strings.HasPrefix(m[1], "av") {
 		q = "aid=" + strings.TrimPrefix(m[1], "av")
@@ -209,6 +225,16 @@ func extractBilibili(ctx context.Context, x *Context, u *url.URL) (*media.Media,
 		} `json:"data"`
 	}
 	body, _, err := netx.Get(ctx, &client, "https://api.bilibili.com/x/web-interface/view?"+q, ref, 4<<20)
+	if err != nil {
+		var se *netx.StatusError
+		if asStatusErr(err, &se) && se.Code == 412 {
+			cleanJar, _ := cookiejar.New(nil)
+			client.Jar = cleanJar
+			_, _, _ = netx.Get(ctx, &client, "https://www.bilibili.com/", nil, 2<<20)
+			biliEnsureBuvid(ctx, &client, home, ref)
+			body, _, err = netx.Get(ctx, &client, "https://api.bilibili.com/x/web-interface/view?"+q, ref, 4<<20)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -256,8 +282,41 @@ func extractBilibili(ctx context.Context, x *Context, u *url.URL) (*media.Media,
 			} `json:"dash"`
 		} `json:"data"`
 	}
-	pu := fmt.Sprintf("https://api.bilibili.com/x/player/playurl?bvid=%s&cid=%d&fnval=4048&fnver=0&fourk=1&qn=127", d.BVID, cid)
+	mixinKey := biliWBIKey(ctx, &client, ref)
+	playParams := map[string]string{
+		"bvid":  d.BVID,
+		"cid":   strconv.FormatInt(cid, 10),
+		"fnval": "4048",
+		"fnver": "0",
+		"fourk": "1",
+		"qn":    "127",
+	}
+	pu := "https://api.bilibili.com/x/player/playurl?" + biliEncodeParams(playParams)
+	if mixinKey != "" {
+		pu = "https://api.bilibili.com/x/player/wbi/playurl?" + biliSignWBI(playParams, mixinKey)
+	}
 	pb, _, err := netx.Get(ctx, &client, pu, ref, 8<<20)
+	if err != nil {
+		// If browser/WAF cookies caused HTTP 412, retry with a clean cookie jar.
+		var se *netx.StatusError
+		if asStatusErr(err, &se) && se.Code == 412 {
+			cleanJar, _ := cookiejar.New(nil)
+			cleanClient := *x.Client
+			cleanClient.Jar = cleanJar
+			_, _, _ = netx.Get(ctx, &cleanClient, "https://www.bilibili.com/", nil, 2<<20)
+			biliEnsureBuvid(ctx, &cleanClient, home, ref)
+			if mk := biliWBIKey(ctx, &cleanClient, ref); mk != "" {
+				pu = "https://api.bilibili.com/x/player/wbi/playurl?" + biliSignWBI(playParams, mk)
+			} else {
+				pu = "https://api.bilibili.com/x/player/playurl?" + biliEncodeParams(playParams)
+			}
+			pb, _, err = netx.Get(ctx, &cleanClient, pu, ref, 8<<20)
+			if err == nil {
+				client = cleanClient
+				mixinKey = biliWBIKey(ctx, &cleanClient, ref)
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -291,7 +350,14 @@ func extractBilibili(ctx context.Context, x *Context, u *url.URL) (*media.Media,
 		return nil, ErrNoMedia
 	}
 	// Best-effort subtitle lookup (works signed-in, or on videos with public CC).
-	subURL := fmt.Sprintf("https://api.bilibili.com/x/player/wbi/v2?bvid=%s&cid=%d", d.BVID, cid)
+	subParams := map[string]string{
+		"bvid": d.BVID,
+		"cid":  strconv.FormatInt(cid, 10),
+	}
+	subURL := "https://api.bilibili.com/x/player/wbi/v2?" + biliEncodeParams(subParams)
+	if mixinKey != "" {
+		subURL = "https://api.bilibili.com/x/player/wbi/v2?" + biliSignWBI(subParams, mixinKey)
+	}
 	if sb, _, serr := netx.Get(ctx, &client, subURL, ref, 2<<20); serr == nil {
 		var pv2 struct {
 			Code int `json:"code"`
@@ -337,4 +403,131 @@ type biliStream struct {
 	Width     int    `json:"width"`
 	Height    int    `json:"height"`
 	FrameRate string `json:"frameRate"`
+}
+
+var biliMixinTable = [64]int{
+	46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
+	33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40,
+	61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11,
+	36, 20, 34, 44, 52,
+}
+
+func biliEnsureBuvid(ctx context.Context, client *http.Client, home *url.URL, ref map[string]string) {
+	if client.Jar == nil {
+		return
+	}
+	has3, has4 := false, false
+	for _, c := range client.Jar.Cookies(home) {
+		if c.Name == "buvid3" && c.Value != "" {
+			has3 = true
+		}
+		if c.Name == "buvid4" && c.Value != "" {
+			has4 = true
+		}
+	}
+	if has3 && has4 {
+		return
+	}
+	sb, _, err := netx.Get(ctx, client, "https://api.bilibili.com/x/frontend/finger/spi", ref, 1<<20)
+	if err != nil {
+		return
+	}
+	var spi struct {
+		Code int `json:"code"`
+		Data struct {
+			B3 string `json:"b_3"`
+			B4 string `json:"b_4"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(sb, &spi) == nil && spi.Code == 0 {
+		var cs []*http.Cookie
+		if !has3 && spi.Data.B3 != "" {
+			cs = append(cs, &http.Cookie{Name: "buvid3", Value: spi.Data.B3, Path: "/", Domain: ".bilibili.com"})
+		}
+		if !has4 && spi.Data.B4 != "" {
+			cs = append(cs, &http.Cookie{Name: "buvid4", Value: spi.Data.B4, Path: "/", Domain: ".bilibili.com"})
+		}
+		if len(cs) > 0 {
+			client.Jar.SetCookies(home, cs)
+		}
+	}
+}
+
+func biliWBIKey(ctx context.Context, client *http.Client, ref map[string]string) string {
+	nb, _, err := netx.Get(ctx, client, "https://api.bilibili.com/x/web-interface/nav", ref, 2<<20)
+	if err != nil {
+		return ""
+	}
+	var nav struct {
+		Data struct {
+			WbiImg struct {
+				ImgURL string `json:"img_url"`
+				SubURL string `json:"sub_url"`
+			} `json:"wbi_img"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(nb, &nav) != nil {
+		return ""
+	}
+	stem := func(u string) string {
+		if u == "" {
+			return ""
+		}
+		b := path.Base(u)
+		return strings.TrimSuffix(b, path.Ext(b))
+	}
+	raw := stem(nav.Data.WbiImg.ImgURL) + stem(nav.Data.WbiImg.SubURL)
+	if len(raw) < 64 {
+		return ""
+	}
+	var key [32]byte
+	for i := 0; i < 32; i++ {
+		key[i] = raw[biliMixinTable[i]]
+	}
+	return string(key[:])
+}
+
+func biliEncodeParams(params map[string]string) string {
+	keys := make([]string, 0, len(params))
+	for k := range params {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	v := url.Values{}
+	for _, k := range keys {
+		v.Set(k, params[k])
+	}
+	return v.Encode()
+}
+
+func biliSignWBI(params map[string]string, mixinKey string) string {
+	cp := make(map[string]string, len(params)+1)
+	for k, v := range params {
+		cp[k] = v
+	}
+	cp["wts"] = strconv.FormatInt(time.Now().Unix(), 10)
+	// Bilibili expects sorted query string encoded in RFC3986 style (%20 for space).
+	keys := make([]string, 0, len(cp))
+	for k := range cp {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteByte('&')
+		}
+		val := strings.Map(func(r rune) rune {
+			if strings.ContainsRune("!'()*", r) {
+				return -1
+			}
+			return r
+		}, cp[k])
+		b.WriteString(url.QueryEscape(k))
+		b.WriteByte('=')
+		b.WriteString(strings.ReplaceAll(url.QueryEscape(val), "+", "%20"))
+	}
+	q := b.String()
+	sum := md5.Sum([]byte(q + mixinKey))
+	return q + "&w_rid=" + hex.EncodeToString(sum[:])
 }

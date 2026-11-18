@@ -442,6 +442,8 @@ func (a *App) row(c *ui.Context, it *item) {
 				ui.Progress(c, -1).Label("Recording").Height(4).TextColor(t.Danger)
 			case it.status == stDownloading:
 				ui.Progress(c, it.frac).Label("Downloading").Height(4)
+			case it.status == stStopped && it.frac >= 0:
+				ui.Progress(c, it.frac).Label("Paused").Height(4).TextColor(t.TextMuted)
 			}
 		})
 
@@ -593,7 +595,13 @@ func (a *App) statusLine(it *item) string {
 	case stFailed:
 		return it.errMsg
 	case stStopped:
-		return "Stopped. Try again to pick up where it left off."
+		if it.frac >= 0 {
+			return fmt.Sprintf("Paused at %d%%", int(it.frac*100))
+		}
+		if it.done > 0 {
+			return fmt.Sprintf("Paused at %s", dui.Bytes(it.done))
+		}
+		return "Paused. Try again to pick up where it left off."
 	}
 	if it.note != "" && it.status != stDone {
 		add(it.note)

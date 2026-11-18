@@ -1,9 +1,13 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"path"
 	"strings"
@@ -12,14 +16,24 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"downit/internal/config"
 	"downit/internal/core"
+	"downit/internal/hls"
+	"downit/internal/netx"
 )
 
 type detectedStream struct {
-	URL         string `json:"url"`
-	Kind        string `json:"kind"` // hls, dash, video, audio
-	ContentType string `json:"ct,omitempty"`
-	Source      string `json:"src,omitempty"`
+	URL         string  `json:"url"`
+	Kind        string  `json:"kind"` // hls, dash, video, audio
+	ContentType string  `json:"ct,omitempty"`
+	Source      string  `json:"src,omitempty"`
+	Duration    float64 `json:"dur,omitempty"`
+}
+
+type streamInfo struct {
+	duration float64
+	live     bool
+	probing  bool
 }
 
 const browserHomeURL = "https://www.youtube.com"
@@ -62,17 +76,21 @@ const streamSnifferScript = `(() => {
 	};
 
 	const seen = new Map();
-	const report = (u, ct, src) => {
+	const report = (u, ct, src, dur) => {
 		try {
 			const abs = new URL(u, location.href).href;
 			const kind = classify(abs, ct);
 			if (!kind) return;
+			const d = (typeof dur === "number" && Number.isFinite(dur) && dur > 0) ? dur : 0;
 			if (window === window.top) {
-				if (!seen.has(abs) && seen.size < 60) {
-					seen.set(abs, { url: abs, kind, ct: ct || "", src: src || "" });
+				const prev = seen.get(abs);
+				if (prev) {
+					if (d > 0 && !prev.dur) prev.dur = d;
+				} else if (seen.size < 60) {
+					seen.set(abs, { url: abs, kind, ct: ct || "", src: src || "", dur: d });
 				}
 			} else {
-				window.top.postMessage({ __downitStream: { url: abs, kind, ct: ct || "", src: src || "" } }, "*");
+				window.top.postMessage({ __downitStream: { url: abs, kind, ct: ct || "", src: src || "", dur: d } }, "*");
 			}
 		} catch (_) {}
 	};
@@ -80,7 +98,11 @@ const streamSnifferScript = `(() => {
 	if (window === window.top) {
 		window.addEventListener("message", (ev) => {
 			const d = ev && ev.data && ev.data.__downitStream;
-			if (d && d.url && !seen.has(d.url) && seen.size < 60) {
+			if (!d || !d.url) return;
+			const prev = seen.get(d.url);
+			if (prev) {
+				if (d.dur > 0 && !prev.dur) prev.dur = d.dur;
+			} else if (seen.size < 60) {
 				seen.set(d.url, d);
 			}
 		});
@@ -120,11 +142,14 @@ const streamSnifferScript = `(() => {
 		try {
 			document.querySelectorAll("video, audio, source").forEach((el) => {
 				const s = el.currentSrc || el.src || el.getAttribute("src");
-				if (s) report(s, el.getAttribute("type") || "", "element");
+				const media = (el.tagName === "SOURCE" ? el.parentElement : el);
+				const dur = media && Number.isFinite(media.duration) && media.duration > 0 ? media.duration : 0;
+				if (s) report(s, el.getAttribute("type") || "", "element", dur);
 			});
 		} catch (_) {}
 	};
 	document.addEventListener("DOMContentLoaded", scanDOM);
+	document.addEventListener("loadedmetadata", scanDOM, true);
 	const origSetAttr = Element.prototype.setAttribute;
 	Element.prototype.setAttribute = function(k, v) {
 		if ((k === "src" || k === "data-src") && (this.tagName === "VIDEO" || this.tagName === "AUDIO" || this.tagName === "SOURCE")) {
@@ -223,8 +248,205 @@ func (a *App) pollBrowserStreams() {
 		}
 		a.update(func() {
 			a.detectedStreams = streams
+			a.probeMissingStreams(streams)
 		})
 	}()
+}
+
+func (a *App) probeMissingStreams(streams []detectedStream) {
+	if a.streamMeta == nil {
+		a.streamMeta = map[string]*streamInfo{}
+	}
+	pageURL := a.browserURL
+	ua := ""
+	if a.browser != nil {
+		ua = a.browser.Page().UserAgent()
+	}
+	for _, st := range streams {
+		info, ok := a.streamMeta[st.URL]
+		if st.Duration > 0 {
+			if !ok {
+				info = &streamInfo{}
+				a.streamMeta[st.URL] = info
+			}
+			info.duration = st.Duration
+			info.probing = false
+			continue
+		}
+		if ok {
+			continue
+		}
+		if st.Kind != "hls" && st.Kind != "video" && st.Kind != "audio" {
+			continue
+		}
+		a.streamMeta[st.URL] = &streamInfo{probing: true}
+		go a.probeStreamDuration(st, pageURL, ua)
+	}
+}
+
+func (a *App) probeStreamDuration(st detectedStream, pageURL, ua string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	var proxy, cookieFile string
+	if a.settings != nil {
+		proxy = a.settings.Proxy
+		cookieFile = config.ExpandHome(a.settings.Cookies)
+		if cookieFile == "" && a.settings.BrowserCookies {
+			cookieFile = config.File("browser-cookies.txt")
+		}
+	}
+	client, err := netx.NewClient(netx.Options{Proxy: proxy, CookieFile: cookieFile})
+	if err != nil {
+		client = &http.Client{Timeout: 6 * time.Second}
+	}
+	headers := map[string]string{}
+	if pageURL != "" {
+		headers["Referer"] = pageURL
+		if pu, err := url.Parse(pageURL); err == nil && pu.Host != "" {
+			headers["Origin"] = pu.Scheme + "://" + pu.Host
+		}
+	}
+	if ua != "" {
+		headers["User-Agent"] = ua
+	}
+
+	var dur float64
+	var live bool
+	switch st.Kind {
+	case "hls":
+		dur, live = probeHLSDuration(ctx, client, st.URL, headers)
+	case "video", "audio":
+		dur = probeMP4Duration(ctx, client, st.URL, headers)
+	}
+
+	a.update(func() {
+		if a.streamMeta == nil {
+			a.streamMeta = map[string]*streamInfo{}
+		}
+		info := a.streamMeta[st.URL]
+		if info == nil {
+			info = &streamInfo{}
+			a.streamMeta[st.URL] = info
+		}
+		info.probing = false
+		if dur > 0 {
+			info.duration = dur
+		}
+		if live {
+			info.live = true
+		}
+	})
+}
+
+func probeHLSDuration(ctx context.Context, client *http.Client, u string, headers map[string]string) (float64, bool) {
+	body, resp, err := netx.Get(ctx, client, u, headers, 4<<20)
+	if err != nil {
+		return 0, false
+	}
+	final := u
+	if resp != nil && resp.Request != nil {
+		final = resp.Request.URL.String()
+	}
+	text := string(body)
+	if hls.IsMaster(text) {
+		m, err := hls.ParseMaster(final, text)
+		if err != nil || len(m.Variants) == 0 {
+			return 0, false
+		}
+		body, resp, err = netx.Get(ctx, client, m.Variants[0].URL, headers, 4<<20)
+		if err != nil {
+			return 0, false
+		}
+		final = m.Variants[0].URL
+		if resp != nil && resp.Request != nil {
+			final = resp.Request.URL.String()
+		}
+		text = string(body)
+	}
+	pl, err := hls.ParseMedia(final, text)
+	if err != nil || len(pl.Segments) == 0 {
+		return 0, false
+	}
+	if !pl.Ended {
+		return 0, true
+	}
+	var total float64
+	for _, seg := range pl.Segments {
+		total += seg.Duration
+	}
+	return total, false
+}
+
+func probeMP4Duration(ctx context.Context, client *http.Client, u string, headers map[string]string) float64 {
+	for _, rng := range []string{"bytes=0-65535", "bytes=-65536"} {
+		req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+		if err != nil {
+			return 0
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		req.Header.Set("Range", rng)
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
+		resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			continue
+		}
+		if d := parseMVHDDuration(data); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+func parseMVHDDuration(data []byte) float64 {
+	tag := []byte("mvhd")
+	for off := 0; ; {
+		i := bytes.Index(data[off:], tag)
+		if i < 0 {
+			return 0
+		}
+		pos := off + i
+		if pos >= 4 && pos+28 <= len(data) {
+			boxSize := binary.BigEndian.Uint32(data[pos-4 : pos])
+			ver := data[pos+4]
+			if boxSize >= 100 && boxSize < 1024 && (ver == 0 || ver == 1) {
+				if ver == 0 {
+					ts := binary.BigEndian.Uint32(data[pos+16 : pos+20])
+					du := binary.BigEndian.Uint32(data[pos+20 : pos+24])
+					if ts > 0 && ts <= 1000000 {
+						d := float64(du) / float64(ts)
+						if d > 0 && d < 86400*30 {
+							return d
+						}
+					}
+				} else if pos+36 <= len(data) {
+					ts := binary.BigEndian.Uint32(data[pos+24 : pos+28])
+					du := binary.BigEndian.Uint64(data[pos+28 : pos+36])
+					if ts > 0 && ts <= 1000000 {
+						d := float64(du) / float64(ts)
+						if d > 0 && d < 86400*30 {
+							return d
+						}
+					}
+				}
+			}
+		}
+		off = pos + 4
+	}
+}
+
+func formatStreamDuration(secs float64) string {
+	n := int(secs + 0.5)
+	if n <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%02d:%02d:%02d", n/3600, (n%3600)/60, n%60)
 }
 
 func (a *App) pollBrowserLoop() {
@@ -490,6 +712,9 @@ func (a *App) streamsPanel(c *ui.Context) {
 						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 							ui.Badge(c, strings.ToUpper(st.Kind))
 							ui.Text(c, streamLabel(st.URL)).SingleLine().Bold().Grow(1)
+							if d := a.streamDurationLabel(st); d != "" {
+								ui.Text(c, d).FontSize(11).TextColor(t.TextMuted).SingleLine()
+							}
 						})
 						ui.Text(c, shortLink(st.URL)).SingleLine().FontSize(11).TextColor(t.TextMuted)
 						ui.Row(c).Gap(6).Justify(ui.End).Children(func() {
@@ -510,6 +735,23 @@ func (a *App) streamsPanel(c *ui.Context) {
 			})
 		})
 	})
+}
+
+func (a *App) streamDurationLabel(st detectedStream) string {
+	if st.Duration > 0 {
+		return formatStreamDuration(st.Duration)
+	}
+	if a.streamMeta != nil {
+		if info := a.streamMeta[st.URL]; info != nil {
+			if info.live {
+				return "LIVE"
+			}
+			if info.duration > 0 {
+				return formatStreamDuration(info.duration)
+			}
+		}
+	}
+	return ""
 }
 
 func streamLabel(raw string) string {
