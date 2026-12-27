@@ -37,7 +37,7 @@ func postJSON(ctx context.Context, x *Context, u string, headers map[string]stri
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return &netx.StatusError{Code: resp.StatusCode, URL: u}
+		return netx.ResponseError(resp, u)
 	}
 	return json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(v)
 }
@@ -513,7 +513,7 @@ func extractTikTok(ctx context.Context, x *Context, u *url.URL) (*media.Media, e
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode >= 400 {
-			return nil, &netx.StatusError{Code: resp.StatusCode, URL: page}
+			return nil, netx.ResponseError(resp, page)
 		}
 		if resp.Request.URL.Path == "/login" {
 			return nil, fmt.Errorf("TikTok asks to sign in for this video; pass --cookies with your tiktok.com cookies")

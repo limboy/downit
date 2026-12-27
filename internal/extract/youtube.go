@@ -110,7 +110,7 @@ func ytPage(ctx context.Context, x *Context, u string) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return nil, &netx.StatusError{Code: resp.StatusCode, URL: u}
+		return nil, netx.ResponseError(resp, u)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 }
@@ -326,7 +326,7 @@ func ytPlayerAPI(ctx context.Context, x *Context, prof ytClientProfile, id, visi
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return nil, &netx.StatusError{Code: resp.StatusCode, URL: req.URL.String()}
+		return nil, netx.ResponseError(resp, req.URL.String())
 	}
 	var p ytPlayer
 	if err := json.NewDecoder(resp.Body).Decode(&p); err != nil {
@@ -652,7 +652,7 @@ func ytBrowse(ctx context.Context, x *Context, lc ytListCtx, token string) (any,
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return nil, &netx.StatusError{Code: resp.StatusCode, URL: u}
+		return nil, netx.ResponseError(resp, u)
 	}
 	var out any
 	err = json.NewDecoder(resp.Body).Decode(&out)

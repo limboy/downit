@@ -1,7 +1,11 @@
 package app
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -338,18 +342,68 @@ func TestFilterDetectedStreams(t *testing.T) {
 	}
 
 	// Durations learned by probing count too: without them the ad stays.
-	learned := map[string]float64{
-		"https://akuma-trstin.mushroomtrack.com/hls/H0yX6RBdk/63378.m3u8": 9274,
-		"https://z6v2p9a8.bkcdn.net/library/994432/0b75918501.mp4":        10,
-		"https://z6v2p9a8.bkcdn.net/library/984100/3161635139.mp4":        5,
+	learned := map[string]*streamInfo{
+		"https://akuma-trstin.mushroomtrack.com/hls/H0yX6RBdk/63378.m3u8": {duration: 9274},
+		"https://z6v2p9a8.bkcdn.net/library/994432/0b75918501.mp4":        {duration: 10},
+		"https://z6v2p9a8.bkcdn.net/library/984100/3161635139.mp4":        {duration: 5},
 	}
 	probed := filterDetectedStreams([]detectedStream{
 		{URL: "https://akuma-trstin.mushroomtrack.com/hls/H0yX6RBdk/63378.m3u8", Kind: "hls"},
 		{URL: "https://z6v2p9a8.bkcdn.net/library/994432/0b75918501.mp4", Kind: "video"},
 		{URL: "https://z6v2p9a8.bkcdn.net/library/984100/3161635139.mp4", Kind: "video"},
-	}, func(st detectedStream) float64 { return learned[st.URL] })
+	}, learned)
 	if len(probed) != 1 || !strings.Contains(probed[0].URL, "63378.m3u8") {
 		t.Errorf("probed ads not dropped: %+v", probed)
+	}
+
+	// HLS variant playlists declared by a master playlist collapse under the master,
+	// and unknown-duration preview/clutter videos beside a long HLS stream are hidden.
+	masterURL := "https://surrit.com/abc-123/playlist.m3u8"
+	variantURL := "https://surrit.com/abc-123/1280x720/video.m3u8"
+	missavMeta := map[string]*streamInfo{
+		masterURL:  {duration: 4334, isMaster: true, height: 720, children: []string{variantURL}},
+		variantURL: {duration: 4334},
+		"https://fourhoi.com/other-001/preview.mp4":     {},
+		"https://cdn.example.com/unknown-unprobed.mp4":  {size: 400 << 10},
+		"https://cdn.example.com/blocked-hover.webm":    {},
+		"https://cdn.example.com/real-full-movie.mp4":   {size: 50 << 20},
+	}
+	collapsed := filterDetectedStreams([]detectedStream{
+		{URL: "https://fourhoi.com/other-001/preview.mp4", Kind: "video"},
+		{URL: "https://fourhoi.com/other-002/clip.mp4", Kind: "video", Preview: true},
+		{URL: "https://cdn.example.com/unknown-unprobed.mp4", Kind: "video"},
+		{URL: "https://cdn.example.com/blocked-hover.webm", Kind: "video"},
+		{URL: variantURL, Kind: "hls"},
+		{URL: masterURL, Kind: "hls"},
+	}, missavMeta)
+	if len(collapsed) != 1 || collapsed[0].URL != masterURL {
+		t.Fatalf("expected only master HLS playlist, got %+v", collapsed)
+	}
+
+	// Even before/without master probing, nested variant URLs under playlist.m3u8 collapse.
+	unprobedMaster := filterDetectedStreams([]detectedStream{
+		{URL: masterURL, Kind: "hls"},
+		{URL: variantURL, Kind: "hls"},
+	}, nil)
+	if len(unprobedMaster) != 1 || unprobedMaster[0].URL != masterURL {
+		t.Fatalf("expected nested variant to collapse under playlist.m3u8, got %+v", unprobedMaster)
+	}
+
+	// A large direct MP4 alternative (>=5MB) beside a long HLS stream is preserved.
+	withAlt := filterDetectedStreams([]detectedStream{
+		{URL: "https://cdn.example.com/real-full-movie.mp4", Kind: "video"},
+		{URL: masterURL, Kind: "hls"},
+	}, missavMeta)
+	if len(withAlt) != 2 || withAlt[0].URL != masterURL {
+		t.Fatalf("expected master first then large MP4, got %+v", withAlt)
+	}
+
+	// A lone direct MP4 with unknown duration (no long HLS stream) is kept.
+	loneMP4 := filterDetectedStreams([]detectedStream{
+		{URL: "https://example.com/movie.mp4", Kind: "video"},
+	}, nil)
+	if len(loneMP4) != 1 {
+		t.Errorf("lone unknown-duration MP4 was dropped: %+v", loneMP4)
 	}
 
 	// Without a long stream beside it, a short clip stays.
@@ -409,4 +463,28 @@ func TestHelpers(t *testing.T) {
 
 func writeDummy(p string) error {
 	return os.WriteFile(p, []byte("x"), 0o644)
+}
+
+func TestProbeHLSMasterAndChildren(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v/playlist.m3u8":
+			w.Write([]byte("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720\n720p/video.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080\n1080p/video.m3u8\n"))
+		case "/v/720p/video.m3u8", "/v/1080p/video.m3u8":
+			w.Write([]byte("#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\n0.ts\n#EXTINF:12.5,\n1.ts\n#EXT-X-ENDLIST\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dur, live, isMaster, children, finalURL, maxH := probeHLS(context.Background(), srv.Client(), srv.URL+"/v/playlist.m3u8", nil)
+	if !isMaster || live || dur != 22.5 || maxH != 1080 || finalURL != srv.URL+"/v/playlist.m3u8" {
+		t.Fatalf("unexpected master probe: dur=%v live=%v master=%v maxH=%d final=%q", dur, live, isMaster, maxH, finalURL)
+	}
+	want720 := srv.URL + "/v/720p/video.m3u8"
+	want1080 := srv.URL + "/v/1080p/video.m3u8"
+	if !slices.Contains(children, want720) || !slices.Contains(children, want1080) {
+		t.Fatalf("missing children %q/%q in %q", want720, want1080, children)
+	}
 }

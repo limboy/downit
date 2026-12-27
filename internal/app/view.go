@@ -588,9 +588,14 @@ func (a *App) row(c *ui.Context, it *item) {
 					}
 				}
 			default:
-				if it.status == stFailed && a.iconButton(c, "details", icInfo, "Error details") {
-					a.errModal = it
-					a.errOpen = true
+				if it.status == stFailed {
+					if strings.Contains(friendlyError(it.errMsg), "Browser tab") && a.iconButton(c, "browse", icGlobe, "Open in Browser Tab") {
+						a.browse(it.url)
+					}
+					if a.iconButton(c, "details", icInfo, "Error details") {
+						a.errModal = it
+						a.errOpen = true
+					}
 				}
 				ic, label := icRetry, "Try again (picks up where it stopped)"
 				if it.status == stStopped {

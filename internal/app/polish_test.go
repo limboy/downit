@@ -423,6 +423,7 @@ func TestFriendlyError(t *testing.T) {
 	for in, want := range map[string]string{
 		"boom": "Boom",
 		"joining video and sound needs FFmpeg; run `downit ffmpeg install`":                                                                                                     "Joining video and sound needs FFmpeg; install it in Settings",
+		"HTTP 403 Forbidden: site requires browser verification (Cloudflare challenge); open it with `downit browse`":                                                           "HTTP 403 Forbidden: site requires browser verification (Cloudflare challenge); open it in the Browser tab, play the video, and download from Media",
 		"YouTube asks this network to sign in to prove it's not a bot; pass --cookies with your youtube.com cookies":                                                            "YouTube asks this network to sign in to prove it's not a bot; sign in with the Browser tab, then try again",
 		"Vimeo encrypts this video with DRM for signed-out viewers; sign in by exporting your vimeo.com cookies and passing --cookies FILE (or `downit settings cookies FILE`)": "Vimeo encrypts this video with DRM for signed-out viewers; sign in with the Browser tab, then try again",
 		"--to needs FFmpeg; run `downit ffmpeg install`":                                                                                                                        "Converting needs FFmpeg; install it in Settings",
@@ -432,6 +433,61 @@ func TestFriendlyError(t *testing.T) {
 		if got := friendlyError(in); got != want {
 			t.Errorf("%q\n got %q\nwant %q", in, got, want)
 		}
+	}
+}
+
+func TestCloudflareChallengeOpenInBrowserTab(t *testing.T) {
+	const target = "https://example.com/protected-video"
+	const challengeErr = "HTTP 403 Forbidden: site requires browser verification (Cloudflare challenge); open it with `downit browse`"
+
+	// 1. Error details modal shows Open in Browser Tab and navigates to Browser.
+	a := newTestApp(t)
+	it := testItem(a, target, stFailed, core.Options{})
+	it.errMsg = challengeErr
+	a.items = []*item{it}
+	a.errModal = it
+	a.errOpen = true
+	tt := ui.NewTester(a.view, 980, 640)
+	if !tt.HasText("Open in Browser Tab") {
+		t.Fatalf("error modal missing Open in Browser Tab: %q", tt.Texts())
+	}
+	if err := tt.Click("Open in Browser Tab"); err != nil {
+		t.Fatalf("click error modal Open in Browser Tab: %v", err)
+	}
+	tt.Frame()
+	if a.errOpen || a.page != "browser" || a.browserURL != target {
+		t.Fatalf("modal browse failed: open=%v page=%q url=%q", a.errOpen, a.page, a.browserURL)
+	}
+
+	// 2. Failed row exposes Open in Browser Tab icon button.
+	a.page = "downloads"
+	a.browserURL = ""
+	tt.Frame()
+	if _, ok := tt.Access("Open in Browser Tab"); !ok {
+		t.Fatalf("failed row missing Open in Browser Tab action")
+	}
+	if err := tt.Click("Open in Browser Tab"); err != nil {
+		t.Fatalf("click row Open in Browser Tab: %v", err)
+	}
+	tt.Frame()
+	if a.page != "browser" || a.browserURL != target {
+		t.Fatalf("row browse failed: page=%q url=%q", a.page, a.browserURL)
+	}
+
+	// 3. Inspect modal error state shows Open in Browser Tab and navigates to Browser.
+	a.page = "downloads"
+	a.browserURL = ""
+	a.inspect = inspectState{open: true, url: target, errMsg: challengeErr}
+	tt.Frame()
+	if !tt.HasText("Open in Browser Tab") {
+		t.Fatalf("inspect modal missing Open in Browser Tab: %q", tt.Texts())
+	}
+	if err := tt.Click("Open in Browser Tab"); err != nil {
+		t.Fatalf("click inspect modal Open in Browser Tab: %v", err)
+	}
+	tt.Frame()
+	if a.inspect.open || a.page != "browser" || a.browserURL != target {
+		t.Fatalf("inspect browse failed: open=%v page=%q url=%q", a.inspect.open, a.page, a.browserURL)
 	}
 }
 

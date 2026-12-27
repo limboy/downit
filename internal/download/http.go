@@ -73,7 +73,7 @@ func (j *Job) request(ctx context.Context, u string, rng string) (*http.Response
 	}
 	if resp.StatusCode >= 400 {
 		resp.Body.Close()
-		return nil, &netx.StatusError{Code: resp.StatusCode, URL: u}
+		return nil, netx.ResponseError(resp, u)
 	}
 	return resp, nil
 }

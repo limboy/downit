@@ -96,7 +96,7 @@ func probe(ctx context.Context, c *http.Client, u string, headers map[string]str
 	}
 	resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return 0, "", &netx.StatusError{Code: resp.StatusCode, URL: u}
+		return 0, "", netx.ResponseError(resp, u)
 	}
 	size := resp.ContentLength
 	if cr := resp.Header.Get("Content-Range"); cr != "" {

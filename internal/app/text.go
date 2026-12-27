@@ -17,6 +17,7 @@ var cliAdvice = []struct {
 	with string
 }{
 	{regexp.MustCompile("run `downit ffmpeg install`"), "install it in Settings"},
+	{regexp.MustCompile("open it with `downit browse`"), "open it in the Browser tab, play the video, and download from Media"},
 	{regexp.MustCompile(`sign in by exporting your \S+ cookies and passing --cookies FILE.*$`), signInAdvice},
 	{regexp.MustCompile(`pass --cookies with .*$`), signInAdvice},
 	{regexp.MustCompile(`^--to needs`), "Converting needs"},

@@ -366,11 +366,25 @@ func (a *App) inspectModal(c *ui.Context) {
 				})
 
 			case a.inspect.errMsg != "":
+				msg := friendlyError(a.inspect.errMsg)
 				ui.Column(c).Gap(8).Padding(8, 0).Children(func() {
-					ui.Text(c, friendlyError(a.inspect.errMsg)).TextColor(t.Danger)
+					ui.Text(c, msg).TextColor(t.Danger)
 					ui.Text(c, a.inspect.url).FontSize(11).TextColor(t.TextMuted).SingleLine()
 				})
 				ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+					switch {
+					case strings.Contains(msg, "in Settings"):
+						if ui.Button(c.Key("insp-settings"), "Open Settings").Clicked() {
+							a.closeInspect()
+							a.page = "settings"
+						}
+					case strings.Contains(msg, "Browser tab"):
+						if ui.Button(c.Key("insp-browse"), "Open in Browser Tab").Clicked() {
+							u := a.inspect.url
+							a.closeInspect()
+							a.browse(u)
+						}
+					}
 					if ui.Button(c.Key("insp-close"), "Close").Clicked() {
 						a.closeInspect()
 					}

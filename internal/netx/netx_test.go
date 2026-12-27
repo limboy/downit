@@ -2,9 +2,13 @@ package netx
 
 import (
 	"context"
+	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -62,5 +66,43 @@ func TestDynamicLimiterSetRate(t *testing.T) {
 	lim.SetRate(0)
 	if err := lim.Wait(context.Background(), 10<<20); err != nil {
 		t.Fatalf("re-unlimited wait failed: %v", err)
+	}
+}
+
+func TestGetDetectsCloudflareChallenge(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cf403":
+			w.Header().Set("cf-mitigated", "challenge")
+			w.WriteHeader(http.StatusForbidden)
+		case "/cf503":
+			w.Header().Set("Cf-Mitigated", "challenge")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer srv.Close()
+
+	_, _, err := Get(context.Background(), srv.Client(), srv.URL+"/cf403", nil, 1<<20)
+	var se *StatusError
+	if !errors.As(err, &se) || !se.Challenge || se.Code != 403 {
+		t.Fatalf("expected 403 Challenge StatusError, got %T %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "403") || !strings.Contains(err.Error(), "downit browse") {
+		t.Errorf("unexpected challenge error text: %q", err.Error())
+	}
+	if !Permanent(err) {
+		t.Errorf("expected challenge error to be permanent")
+	}
+
+	_, _, err = Get(context.Background(), srv.Client(), srv.URL+"/cf503", nil, 1<<20)
+	if !errors.As(err, &se) || !se.Challenge || !Permanent(err) {
+		t.Fatalf("expected 503 Challenge to be permanent, got %v", err)
+	}
+
+	_, _, err = Get(context.Background(), srv.Client(), srv.URL+"/plain403", nil, 1<<20)
+	if !errors.As(err, &se) || se.Challenge || err.Error() != "HTTP 403 Forbidden" {
+		t.Fatalf("expected plain 403 without challenge, got %+v (%v)", se, err)
 	}
 }

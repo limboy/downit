@@ -46,7 +46,7 @@ type hlsState struct {
 
 func isThrottle403(err error) bool {
 	var se *netx.StatusError
-	return errors.As(err, &se) && (se.Code == 403 || se.Code == 429)
+	return errors.As(err, &se) && !se.Challenge && (se.Code == 403 || se.Code == 429)
 }
 
 func readBody(r io.Reader, sizeHint int64) ([]byte, error) {

@@ -469,19 +469,45 @@ func (lr *limited) Read(p []byte) (int, error) {
 
 // StatusError is an HTTP response that was not a success.
 type StatusError struct {
-	Code int
-	URL  string
+	Code      int
+	URL       string
+	Challenge bool // server asked for browser verification (e.g. Cloudflare)
 }
 
 func (e *StatusError) Error() string {
+	if e.Challenge {
+		return fmt.Sprintf("HTTP %d %s: site requires browser verification (Cloudflare challenge); open it with `downit browse`", e.Code, http.StatusText(e.Code))
+	}
 	return fmt.Sprintf("HTTP %d %s", e.Code, http.StatusText(e.Code))
+}
+
+// ResponseError builds a StatusError from a failed HTTP response, marking
+// Cloudflare browser challenges (cf-mitigated: challenge).
+func ResponseError(resp *http.Response, u string) *StatusError {
+	code := 0
+	if resp != nil {
+		code = resp.StatusCode
+	}
+	return &StatusError{Code: code, URL: u, Challenge: isChallenge(resp)}
+}
+
+func isChallenge(resp *http.Response) bool {
+	if resp == nil {
+		return false
+	}
+	for _, v := range resp.Header.Values("Cf-Mitigated") {
+		if strings.Contains(strings.ToLower(v), "challenge") {
+			return true
+		}
+	}
+	return false
 }
 
 // Permanent reports whether retrying cannot help.
 func Permanent(err error) bool {
 	var se *StatusError
 	if errors.As(err, &se) {
-		return se.Code == 401 || se.Code == 403 || se.Code == 404 || se.Code == 410
+		return se.Challenge || se.Code == 401 || se.Code == 403 || se.Code == 404 || se.Code == 410
 	}
 	return false
 }
@@ -501,7 +527,7 @@ func Get(ctx context.Context, c *http.Client, u string, headers map[string]strin
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return nil, resp, &StatusError{Code: resp.StatusCode, URL: u}
+		return nil, resp, ResponseError(resp, u)
 	}
 	if limit <= 0 {
 		limit = 16 << 20
