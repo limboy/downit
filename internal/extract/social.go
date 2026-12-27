@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -63,6 +64,10 @@ var (
 	reXResPath = regexp.MustCompile(`/(\d+)x(\d+)/`)
 )
 
+const xEmbedOrigin = "https://platform.twitter.com"
+
+var xSyndicationBase = "https://cdn.syndication.twimg.com/tweet-result"
+
 var xSite = Site{
 	Name:  "X",
 	Reads: "posts with video or GIFs",
@@ -73,12 +78,22 @@ var xSite = Site{
 	Extract: func(ctx context.Context, x *Context, u *url.URL) (*media.Media, error) {
 		id := reTweet.FindStringSubmatch(u.Path)[1]
 		var t xTweet
-		// The embed widget's endpoint; its token is not checked.
-		if err := getJSON(ctx, x, "https://cdn.syndication.twimg.com/tweet-result?id="+id+"&lang=en&token=downit", &t); err != nil {
+		// X's embed syndication endpoint requires an ID-derived token, signature
+		// query parameters, and the embed Origin header.
+		headers := map[string]string{
+			"Accept":  "application/json",
+			"Origin":  xEmbedOrigin,
+			"Referer": xEmbedOrigin + "/",
+		}
+		body, _, err := netx.Get(ctx, x.Client, xSyndicationURL(id), headers, 32<<20)
+		if err != nil {
 			var se *netx.StatusError
 			if asStatusErr(err, &se) && se.Code == 404 {
 				return nil, fmt.Errorf("this post doesn't exist, is private, or needs a signed-in account")
 			}
+			return nil, err
+		}
+		if err := json.Unmarshal(body, &t); err != nil {
 			return nil, err
 		}
 		if t.Typename == "TweetTombstone" {
@@ -170,6 +185,272 @@ type xTweet struct {
 		ScreenName string `json:"screen_name"`
 	} `json:"user"`
 	Quoted *xTweet `json:"quoted_tweet"`
+}
+
+func xSyndicationURL(id string) string {
+	var b strings.Builder
+	b.WriteString(xSyndicationBase)
+	b.WriteString("?id=")
+	b.WriteString(url.QueryEscape(id))
+	b.WriteString("&lang=en&token=")
+	b.WriteString(url.QueryEscape(xSyndicationToken(id)))
+	for _, kv := range xSyndicationSignature(id) {
+		b.WriteByte('&')
+		b.WriteString(url.QueryEscape(kv[0]))
+		b.WriteByte('=')
+		b.WriteString(url.QueryEscape(kv[1]))
+	}
+	return b.String()
+}
+
+func xSyndicationToken(id string) string {
+	n, err := strconv.ParseFloat(id, 64)
+	if err != nil {
+		return ""
+	}
+	s := jsFloatToBase36((n / 1e15) * math.Pi)
+	var out strings.Builder
+	out.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] != '0' && s[i] != '.' {
+			out.WriteByte(s[i])
+		}
+	}
+	return out.String()
+}
+
+// xSyndicationSignature computes the extra query parameters required by
+// cdn.syndication.twimg.com/tweet-result, matching platform.twitter.com's embed JS.
+func xSyndicationSignature(id string) [][2]string {
+	var seed uint32 = 9
+	const mult uint32 = 387420489 // 9^9
+	for i := 0; i < len(id); i++ {
+		seed = (seed ^ uint32(id[i])) * mult
+	}
+	seed ^= seed >> 9
+
+	randF := func() float64 {
+		seed += 0x6d2b79f5
+		h := seed
+		h = (h ^ (h >> 15)) * (h | 1)
+		h ^= h + (h^(h>>7))*(h|61)
+		return float64(h^(h>>14)) / 4294967296.0
+	}
+	randByte := func() int {
+		return int(math.Floor(randF() * 256))
+	}
+	randRange := func(lo, hi int) float64 {
+		v := float64(randByte()*(hi-lo))/255.0 + float64(lo)
+		r, _ := strconv.ParseFloat(strconv.FormatFloat(v, 'f', 2, 64), 64)
+		return r
+	}
+
+	idNum, err := strconv.ParseFloat(id, 64)
+	if err != nil {
+		idNum = math.NaN()
+	}
+
+	var params [][2]string
+	idx := map[string]int{}
+	for i := 0; float64(i) < randRange(4, 10); i++ {
+		rs := jsFloatToBase36(randF())
+		name := ""
+		if len(rs) > 2 {
+			end := 8
+			if len(rs) < end {
+				end = len(rs)
+			}
+			name = rs[2:end]
+		}
+		prod := jsNumberString(idNum * float64(randByte()))
+		take := int(math.Trunc(randRange(7, 15)))
+		digits := prod
+		if take < len(digits) {
+			digits = digits[len(digits)-take:]
+		}
+		digits, _, _ = strings.Cut(digits, "e")
+		if digits == "" {
+			digits = "-1"
+		}
+		var rev strings.Builder
+		rev.Grow(len(digits))
+		for j := len(digits) - 1; j >= 0; j-- {
+			if digits[j] != '0' {
+				rev.WriteByte(digits[j])
+			}
+		}
+		var val float64
+		if rev.Len() > 0 {
+			if parsed, perr := strconv.ParseFloat(rev.String(), 64); perr == nil {
+				val = parsed
+			} else {
+				val = math.NaN()
+			}
+		}
+		encoded := strings.Replace(jsFloatToBase36(val*math.Pi), ".", "8", 1)
+		if pos, ok := idx[name]; ok {
+			params[pos][1] = encoded
+		} else {
+			idx[name] = len(params)
+			params = append(params, [2]string{name, encoded})
+		}
+	}
+	return params
+}
+
+// jsNumberString formats a float64 identically to ECMAScript Number::toString(x, 10).
+func jsNumberString(v float64) string {
+	if math.IsNaN(v) {
+		return "NaN"
+	}
+	if math.IsInf(v, 1) {
+		return "Infinity"
+	}
+	if math.IsInf(v, -1) {
+		return "-Infinity"
+	}
+	if v == 0 {
+		return "0"
+	}
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	raw := strconv.FormatFloat(v, 'e', -1, 64)
+	mant, expStr, _ := strings.Cut(raw, "e")
+	exp, _ := strconv.Atoi(expStr)
+	digits := strings.Replace(mant, ".", "", 1)
+	k := len(digits)
+	n := exp + 1
+
+	var out strings.Builder
+	if neg {
+		out.WriteByte('-')
+	}
+	switch {
+	case k <= n && n <= 21:
+		out.WriteString(digits)
+		for i := k; i < n; i++ {
+			out.WriteByte('0')
+		}
+	case 0 < n && n <= 21:
+		out.WriteString(digits[:n])
+		out.WriteByte('.')
+		out.WriteString(digits[n:])
+	case -6 < n && n <= 0:
+		out.WriteString("0.")
+		for i := 0; i < -n; i++ {
+			out.WriteByte('0')
+		}
+		out.WriteString(digits)
+	default:
+		out.WriteByte(digits[0])
+		if k > 1 {
+			out.WriteByte('.')
+			out.WriteString(digits[1:])
+		}
+		out.WriteByte('e')
+		if n-1 >= 0 {
+			out.WriteByte('+')
+			out.WriteString(strconv.Itoa(n - 1))
+		} else {
+			out.WriteString(strconv.Itoa(n - 1))
+		}
+	}
+	return out.String()
+}
+
+// jsFloatToBase36 formats a float64 identically to V8's DoubleToRadixCString(..., 36).
+func jsFloatToBase36(v float64) string {
+	const digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+	if math.IsNaN(v) {
+		return "NaN"
+	}
+	if math.IsInf(v, 1) {
+		return "Infinity"
+	}
+	if math.IsInf(v, -1) {
+		return "-Infinity"
+	}
+	if v == 0 {
+		return "0"
+	}
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	integer := math.Floor(v)
+	fraction := v - integer
+	delta := 0.5 * (math.Nextafter(v, math.Inf(1)) - v)
+	if delta < math.SmallestNonzeroFloat64 {
+		delta = math.SmallestNonzeroFloat64
+	}
+
+	var frac []byte
+	if fraction >= delta {
+		for {
+			fraction *= 36
+			delta *= 36
+			d := int(fraction)
+			frac = append(frac, digits[d])
+			fraction -= float64(d)
+			if fraction > 0.5 || (fraction == 0.5 && (d&1) == 1) {
+				if fraction+delta > 1 {
+					carry := true
+					for i := len(frac) - 1; i >= 0; i-- {
+						c := frac[i]
+						var dv int
+						if c <= '9' {
+							dv = int(c - '0')
+						} else {
+							dv = int(c-'a') + 10
+						}
+						if dv+1 < 36 {
+							frac[i] = digits[dv+1]
+							frac = frac[:i+1]
+							carry = false
+							break
+						}
+					}
+					if carry {
+						frac = nil
+						integer += 1
+					}
+					break
+				}
+			}
+			if fraction < delta {
+				break
+			}
+		}
+	}
+
+	var intStr string
+	if integer < (1 << 53) {
+		intStr = strconv.FormatUint(uint64(integer), 36)
+	} else {
+		var rev []byte
+		for integer >= 1 {
+			rem := int(math.Mod(integer, 36))
+			rev = append(rev, digits[rem])
+			integer = math.Floor(integer / 36)
+		}
+		for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+			rev[i], rev[j] = rev[j], rev[i]
+		}
+		intStr = string(rev)
+	}
+
+	var out strings.Builder
+	if neg {
+		out.WriteByte('-')
+	}
+	out.WriteString(intStr)
+	if len(frac) > 0 {
+		out.WriteByte('.')
+		out.Write(frac)
+	}
+	return out.String()
 }
 
 func asStatusErr(err error, target **netx.StatusError) bool {

@@ -152,6 +152,66 @@ func TestThreadsMatchAndParse(t *testing.T) {
 	}
 }
 
+func TestXSyndicationURLAndExtract(t *testing.T) {
+	cases := []struct {
+		id   string
+		want string
+	}{
+		{
+			id:   "2136631672309211458",
+			want: "https://cdn.syndication.twimg.com/tweet-result?id=2136631672309211458&lang=en&token=56gfckhqfof&p17n9b=1lqdw8z3d2ov&n8kems=9plg18ibellq&s9p9di=7vodx8e0osjb&7c3v66=7be6w8uxguhw&hn2bxj=c3a89icgtl8s&wogfyl=353l8adtdzgp",
+		},
+		{
+			id:   "20",
+			want: "https://cdn.syndication.twimg.com/tweet-result?id=20&lang=en&token=6dq1a2xwd93&ze8mfk=k88uky2gg23&j1ghe1=l489jzjbkh2l&pyx60j=68a70akmheav&cs3zr6=p84s16ahxl7f&fakayn=21k8d1xsh8oz&04bfdv=268jflo5t1gs&vntql1=2f8yq440qrk8",
+		},
+		{
+			id:   "1000000000000000",
+			want: "https://cdn.syndication.twimg.com/tweet-result?id=1000000000000000&lang=en&token=353i5ab8p5f&xli9gk=0&bhcq54=0&o3u2g2=0&bkmkx8=0&0ocbky=0&0f1s84=0",
+		},
+		{
+			id:   "9999999999999999999",
+			want: "https://cdn.syndication.twimg.com/tweet-result?id=9999999999999999999&lang=en&token=o8nxcsgioad&iondgk=0&k19h3b=d870bf040j8e&k6wzg5=0&y85ice=0&k7f84w=0&r5uch9=1h8pypwsqmqw",
+		},
+	}
+	for _, tc := range cases {
+		if got := xSyndicationURL(tc.id); got != tc.want {
+			t.Fatalf("xSyndicationURL(%s) mismatch:\n got: %s\nwant: %s", tc.id, got, tc.want)
+		}
+	}
+
+	var gotOrigin, gotReferer, gotToken string
+	var gotQuery url.Values
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotOrigin = r.Header.Get("Origin")
+		gotReferer = r.Header.Get("Referer")
+		gotQuery = r.URL.Query()
+		gotToken = gotQuery.Get("token")
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"__typename":"Tweet","text":"Sample post https://t.co/abc","created_at":"2026-12-26T01:14:22.000Z","user":{"name":"kmdr","screen_name":"kmdrfx"},"mediaDetails":[{"type":"video","media_url_https":"https://pbs.twimg.com/thumb.jpg","video_info":{"duration_millis":81666,"variants":[{"bitrate":10368000,"content_type":"video/mp4","url":"https://video.twimg.com/amplify_video/1/vid/avc1/1920x1080/test.mp4"}]}}]}`))
+	}))
+	defer srv.Close()
+
+	prevBase := xSyndicationBase
+	xSyndicationBase = srv.URL
+	defer func() { xSyndicationBase = prevBase }()
+
+	u, _ := url.Parse("https://x.com/kmdrfx/status/2136631672309211458")
+	m, err := xSite.Extract(context.Background(), &Context{Client: srv.Client()}, u)
+	if err != nil {
+		t.Fatalf("xSite.Extract failed: %v", err)
+	}
+	if gotOrigin != xEmbedOrigin || gotReferer != xEmbedOrigin+"/" {
+		t.Fatalf("unexpected headers: Origin=%q Referer=%q", gotOrigin, gotReferer)
+	}
+	if gotToken != "56gfckhqfof" || gotQuery.Get("p17n9b") != "1lqdw8z3d2ov" {
+		t.Fatalf("unexpected query params: %v", gotQuery)
+	}
+	if m.Title != "Sample post" || m.Author != "kmdr" || len(m.Formats) != 1 || m.Formats[0].Width != 1920 || m.Formats[0].Height != 1080 {
+		t.Fatalf("unexpected extracted media: %+v", m)
+	}
+}
+
 func mustJSONString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
