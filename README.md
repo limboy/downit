@@ -111,3 +111,5 @@ Downit is modeled on [Downbit](https://downbit.app), and its interface is built 
 
 Download only what you have the right to save. The screenshots show
 [Blender Studio](https://studio.blender.org) open movies.
+
+Downit is released under the [MIT License](LICENSE).
