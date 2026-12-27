@@ -5,12 +5,17 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/url"
 	"os"
+	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,7 +42,8 @@ type LaunchOptions struct {
 type status int
 
 const (
-	stLooking status = iota
+	stWaiting status = iota // for a slot of downloads at once
+	stLooking
 	stDownloading
 	stProcessing
 	stDone
@@ -60,8 +66,8 @@ type item struct {
 	thumbURL string
 	thumb    *ui.Bitmap
 	thumbRef string // page to send as Referer when fetching the cover
-	asked    bool // thumbnail requested
-	titled   bool // title came from the page, not the file
+	asked    bool   // thumbnail requested
+	titled   bool   // title came from the page, not the file
 	status   status
 	stage    string
 	errMsg   string
@@ -78,6 +84,9 @@ type item struct {
 	when     time.Time
 	job      *job
 	fromLib  time.Time // the library entry it shows, to remove it
+	playlist string    // the playlist it is an item of
+	index    int       // its place in it
+	onDone   func(*item, core.Result)
 }
 
 // job is one press of Download (or one subscription check): a runner with
@@ -86,6 +95,7 @@ type job struct {
 	id          int64
 	url         string
 	opts        core.Options
+	batch       bool // its tasks are rows of their own from the first on
 	runner      *core.Runner
 	cancel      context.CancelFunc
 	discard     chan struct{}
@@ -100,6 +110,7 @@ func (j *job) stop() {
 // App holds everything the window shows.
 type App struct {
 	win      *mygo.Window
+	winNow   atomic.Pointer[mygo.Window] // win, for other goroutines
 	settings *config.Settings
 
 	page     string // "downloads", "browser", "subs", "settings"
@@ -115,28 +126,28 @@ type App struct {
 	peekSubs   []media.Subtitle
 	peekCancel context.CancelFunc
 
-	items       []*item // newest first
-	visible     []*item // filtered view of items
-	byTask      map[[2]int64]*item
-	jobs        map[int64]*job
-	list        ui.ListState
-	nextKey     int64
-	jobSeq      atomic.Int64
-	sem         chan struct{}
-	semSize     int
-	limiter     *netx.Limiter
-	thumbs      map[string]*ui.Bitmap
-	thumbAsk    map[string]bool
-	toasts      []string
-	clipOffer   string
-	lastClip    string
-	quitting    bool
-	filterMode  int // 0 all, 1 active, 2 done, 3 failed
-	search      string
+	items      []*item // newest first
+	visible    []*item // filtered view of items
+	byTask     map[[2]int64]*item
+	jobs       map[int64]*job
+	list       ui.ListState
+	nextKey    int64
+	jobSeq     atomic.Int64
+	sem        chan struct{}
+	semSize    int
+	limiter    *netx.Limiter
+	thumbs     map[string]*ui.Bitmap
+	thumbAsk   map[string]bool
+	toasts     []string
+	clipOffer  string
+	lastClip   string
+	quitAsked  bool // the question is up, or its answer is being carried out
+	quitting   bool // nothing holds the app back any more
+	queueDirty bool
+	filterMode int // 0 all, 1 active, 2 done, 3 failed
 
-	focusLink   bool
-	focusAddr   bool
-	focusSearch bool
+	focusLink bool
+	focusAddr bool
 
 	errModal  *item
 	errOpen   bool
@@ -158,7 +169,6 @@ type App struct {
 	browserSite       string
 	streamMeta        map[string]*streamInfo
 	streamDrawer      bool
-	sitesMenu         bool
 	cookieMenu        bool
 	browserCookieInfo string
 
@@ -183,7 +193,12 @@ type App struct {
 	cookieErr string
 	rateErr   string
 	proxyErr  string
-	client    *httpClient
+	// What the fields hold while it is not valid.
+	rateDraft  *string
+	proxyDraft *string
+	unsubAsk   store.Subscription
+	unsubDlg   bool
+	client     *httpClient
 }
 
 var qualities = []string{"best", "2160", "1440", "1080", "720", "480", "360"}
@@ -225,10 +240,11 @@ func Run(opts LaunchOptions) error {
 		return i
 	}
 	a.loadLibrary()
+	a.restoreQueue()
 	a.refreshMissingFiles()
 	a.subs, _ = store.Subscriptions()
 	a.refreshFFmpeg()
-	a.client = newHTTPClient()
+	a.client = newHTTPClient(s.Proxy)
 	rateBytes, _ := netx.ParseRate(s.Rate)
 	a.limiter = netx.NewDynamicLimiter(rateBytes)
 
@@ -254,17 +270,19 @@ func Run(opts LaunchOptions) error {
 	mygo.App.OnDidBecomeActive(func() {
 		a.offerClipboard()
 		a.refreshMissingFiles()
+		a.reloadShared()
 	})
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
-		if a.quitting || e.SessionEnding || a.activeCount() == 0 {
-			a.stopAll()
-			a.releasePower()
+		if !a.beforeQuit(e) {
 			return
 		}
-		e.PreventDefault()
-		active := a.activeCount()
-		win := a.win
-		go a.confirmQuit(win, active)
+		live := 0
+		for _, it := range a.items {
+			if it.live && it.status.active() {
+				live++
+			}
+		}
+		go a.confirmQuit(a.win, a.activeCount(), live)
 	})
 	mygo.App.OnQuitCanceled(func() {
 		a.quitting = false
@@ -302,6 +320,14 @@ func (a *App) buildMenu() *mygo.Menu {
 			}
 		}
 	}
+	// The menu gets these keys even while a web page has the focus.
+	inBrowser := func(fn func(*mygo.Page)) func(*mygo.MenuItem, *mygo.Window) {
+		return func(*mygo.MenuItem, *mygo.Window) {
+			if a.page == "browser" && a.browser != nil && !a.browser.IsDestroyed() {
+				fn(a.browser.Page())
+			}
+		}
+	}
 	return mygo.NewMenu([]*mygo.MenuItem{
 		{Role: mygo.RoleAppMenu},
 		{Label: "File", Submenu: []*mygo.MenuItem{
@@ -319,11 +345,11 @@ func (a *App) buildMenu() *mygo.Menu {
 					mygo.RunOnMain(func() {
 						a.openWindow()
 						a.page = "downloads"
-						if n := a.download(text); n > 0 {
+						if len(links(text)) > 0 {
 							a.clipOffer = ""
-							a.toasts = append(a.toasts, fmt.Sprintf("Started %d download(s)", n))
+							a.toasts = append(a.toasts, startedText(a.download(text)))
 						} else {
-							a.toasts = append(a.toasts, "No link found in clipboard")
+							a.toasts = append(a.toasts, "There's no link on the clipboard")
 						}
 						if a.win != nil {
 							a.win.Invalidate()
@@ -356,10 +382,31 @@ func (a *App) buildMenu() *mygo.Menu {
 			{Label: "Subscriptions", Accelerator: "CmdOrCtrl+3", Click: goPage("subs")},
 			{Label: "Settings", Accelerator: "CmdOrCtrl+,", Click: goPage("settings")},
 			mygo.Separator(),
+			{Label: "Back", Accelerator: "CmdOrCtrl+[", Click: inBrowser((*mygo.Page).GoBack)},
+			{Label: "Forward", Accelerator: "CmdOrCtrl+]", Click: inBrowser((*mygo.Page).GoForward)},
+			{Label: "Reload Page", Accelerator: "CmdOrCtrl+R", Click: inBrowser((*mygo.Page).Reload)},
+			{Label: "Open Location…", Accelerator: "CmdOrCtrl+L", Click: func(*mygo.MenuItem, *mygo.Window) {
+				a.openWindow()
+				a.focusEntry()
+				if a.win != nil {
+					a.win.Invalidate()
+				}
+			}},
+			mygo.Separator(),
 			{Role: mygo.RoleToggleFullScreen},
 		}},
 		{Role: mygo.RoleWindowMenu},
 	})
+}
+
+// focusEntry puts the caret where the page takes a link.
+func (a *App) focusEntry() {
+	if a.page == "browser" {
+		a.focusAddr = true
+		return
+	}
+	a.page = "downloads"
+	a.focusLink = true
 }
 
 func (a *App) openWindow() {
@@ -373,13 +420,15 @@ func (a *App) openWindow() {
 		TitleBarStyle: mygo.TitleBarHiddenInset,
 		Width:         980,
 		Height:        640,
-		MinWidth:  700,
-		MinHeight: 440,
-		StateKey:  "main",
-		Content:   ui.View(a.view),
+		MinWidth:      700,
+		MinHeight:     440,
+		StateKey:      "main",
+		Content:       ui.View(a.view),
 	})
+	a.winNow.Store(a.win)
 	a.win.OnClose(func(*mygo.CloseEvent) {
 		a.win = nil
+		a.winNow.Store(nil)
 		a.browser = nil
 	})
 	a.initBrowser()
@@ -387,9 +436,10 @@ func (a *App) openWindow() {
 	a.syncRuntimeState()
 }
 
-// update runs fn on the main thread and redraws, when there's a window.
+// update runs fn on the main thread and redraws, when there's a window. It
+// may return before fn has run.
 func (a *App) update(fn func()) {
-	if w := a.win; w != nil {
+	if w := a.winNow.Load(); w != nil {
 		w.Update(fn)
 		return
 	}
@@ -401,7 +451,7 @@ func (a *App) loadLibrary() {
 	for i := len(all) - 1; i >= 0 && len(a.items) < 500; i-- {
 		d := all[i]
 		it := &item{key: a.newKey(), url: d.URL, title: d.Title, site: d.Site, quality: d.Quality, path: d.Path,
-			thumbURL: d.Thumb, size: d.Size, when: d.Time, fromLib: d.Time}
+			thumbURL: d.Thumb, size: d.Size, when: d.Time, fromLib: d.Time, frac: -1}
 		if d.Status == "done" {
 			it.status = stDone
 		} else {
@@ -578,44 +628,68 @@ func (a *App) refreshMissingFiles() {
 }
 
 // download starts every link in text with the options chosen above the list.
-func (a *App) download(text string) int {
-	ls := links(text)
-	for _, l := range ls {
-		opts := core.Options{
-			Audio:     a.audioIdx == 1,
-			SubsOnly:  a.subsOnly,
-			Quality:   a.quality,
-			SubLangs:  strings.TrimSpace(a.subLangs),
-			SubFormat: a.subFormat(),
-			SubFiles:  a.subFiles,
-			Source:    "app",
+// A link that is already running is left alone, and one that is paused
+// picks up where it left off.
+func (a *App) download(text string) (started, running int) {
+	for _, l := range links(text) {
+		if a.start(l) {
+			started++
+		} else {
+			running++
 		}
-		if opts.Quality == "best" {
-			opts.Quality = ""
-		}
-		a.startWithOptions(l, opts, nil)
 	}
-	return len(ls)
+	return started, running
 }
 
-// start adds a row for a link and runs it.
-func (a *App) start(link string, audio bool, quality string, onDone func(core.Result)) *item {
-	opts := core.Options{
-		Audio:     audio,
-		SubsOnly:  a.subsOnly && !audio,
-		Quality:   quality,
-		SubLangs:  strings.TrimSpace(a.subLangs),
-		SubFormat: a.subFormat(),
-		SubFiles:  a.subFiles,
-		Source:    "app",
-	}
-	if quality == "best" {
-		opts.Quality = ""
-	}
-	return a.startWithOptions(link, opts, onDone)
+// start downloads one link as download does, and reports whether it started.
+func (a *App) start(link string) bool {
+	_, started := a.startOnce(link, a.barOptions(), nil)
+	return started
 }
 
-func (a *App) startWithOptions(link string, opts core.Options, onDone func(core.Result)) *item {
+// startOnce downloads a link unless the same download is running already,
+// and picks it up again if it's paused. It returns the download's row.
+func (a *App) startOnce(link string, opts core.Options, onDone func(*item, core.Result)) (it *item, started bool) {
+	it = a.sameDownload(link, opts)
+	switch {
+	case it == nil:
+		return a.startWithOptions(link, opts, onDone), true
+	case it.status.active():
+		return it, false
+	}
+	if len(opts.Headers) > 0 { // what the page sends now
+		it.job.opts.Headers = opts.Headers
+	}
+	if onDone != nil {
+		it.onDone = onDone
+	}
+	a.retry(it)
+	return it, true
+}
+
+// startedText says what download did.
+func startedText(started, running int) string {
+	switch {
+	case started == 0 && running == 1:
+		return "That link is already downloading"
+	case started == 0:
+		return "Those links are already downloading"
+	case running > 0:
+		return fmt.Sprintf("Started %s; %d already running", count(started, "download"), running)
+	}
+	return "Started " + count(started, "download")
+}
+
+// startWithOptions adds a row for a link and runs it.
+func (a *App) startWithOptions(link string, opts core.Options, onDone func(*item, core.Result)) *item {
+	it := &item{key: a.newKey(), url: link, title: shortLink(link), frac: -1, onDone: onDone, playlist: opts.Playlist, index: opts.Index}
+	a.items = slices.Concat([]*item{it}, a.items)
+	a.run(it, opts)
+	return it
+}
+
+// run downloads a row's link, anew or after it stopped.
+func (a *App) run(it *item, opts core.Options) {
 	a.ensureSem()
 	if opts.Source == "" {
 		opts.Source = "app"
@@ -623,17 +697,26 @@ func (a *App) startWithOptions(link string, opts core.Options, onDone func(core.
 	if a.jobs == nil {
 		a.jobs = map[int64]*job{}
 	}
+	link := it.url
 	ctx, cancel := context.WithCancel(context.Background())
 	j := &job{id: a.jobSeq.Add(1), url: link, opts: opts, cancel: cancel, discard: make(chan struct{})}
-	it := &item{key: a.newKey(), taskID: 1, url: link, title: shortLink(link), status: stLooking, when: time.Now(), job: j, frac: -1}
-	a.items = append([]*item{it}, a.items...)
+	if it.status != stStopped { // what a paused one has is still there
+		it.frac, it.done, it.total = -1, 0, 0
+	}
+	it.job, it.taskID, it.status, it.when = j, 1, stLooking, time.Now()
+	it.stage, it.errMsg, it.note, it.path = "", "", "", ""
+	it.speed, it.eta, it.liveSecs, it.size = 0, 0, 0, 0
+	it.live, it.skipped, it.missing = false, false, false
+	it.fromLib = time.Time{}
 	a.byTask[[2]int64{j.id, 1}] = it
 	a.jobs[j.id] = j
 	a.syncRuntimeState()
+	a.queueChanged()
 
-	s := *a.settings // a copy: the window may change settings meanwhile
+	s := a.engineSettings() // a copy: the window may change settings meanwhile
 	sem := a.sem
 	lim := a.limiter
+	onDone := it.onDone
 	rep := &reporter{a: a, job: j.id}
 	go func() {
 		if s.BrowserCookies && s.Cookies == "" && opts.CookieFile == "" && !opts.NoCookies {
@@ -646,6 +729,7 @@ func (a *App) startWithOptions(link string, opts core.Options, onDone func(core.
 				delete(a.byTask, [2]int64{j.id, 1})
 				delete(a.jobs, j.id)
 				a.syncRuntimeState()
+				a.queueChanged()
 			})
 			return
 		}
@@ -661,11 +745,10 @@ func (a *App) startWithOptions(link string, opts core.Options, onDone func(core.
 		})
 		if onDone != nil {
 			for _, res := range results {
-				onDone(res)
+				onDone(it, res)
 			}
 		}
 	}()
-	return it
 }
 
 func (a *App) stop(it *item) {
@@ -688,33 +771,38 @@ func (a *App) stop(it *item) {
 		if it.job.runner.CancelTask(it.taskID) {
 			return
 		}
+		if it.taskID > 1 || it.job.batch {
+			return // it just ended by itself, and the others go on
+		}
 	}
 	it.job.stop()
 }
 
-func (a *App) retryAllFailed() {
-	var failed []*item
-	for _, it := range a.items {
-		if it.status == stFailed {
-			failed = append(failed, it)
+// retryAll runs every row with a status again, those first in line first.
+func (a *App) retryAll(st status) {
+	for _, it := range slices.Clone(a.items) {
+		if it.status == st {
+			a.retry(it)
 		}
-	}
-	for _, it := range failed {
-		a.retry(it)
 	}
 }
 
+// retry runs a row again, in its place in the list.
 func (a *App) retry(it *item) {
-	opts := core.Options{Audio: a.audioIdx == 1, Quality: a.quality, Source: "app"}
-	if opts.Quality == "best" {
-		opts.Quality = ""
+	if it.status.active() {
+		return
 	}
-	if it.job != nil {
-		opts = it.job.opts
-	}
-	u := it.url
-	a.remove(it)
-	a.startWithOptions(u, opts, nil)
+	opts := a.optionsFor(it)
+	a.forget(it)
+	a.run(it, opts)
+}
+
+// downloadAgain fetches a finished item anew, leaving its row and file.
+func (a *App) downloadAgain(it *item) {
+	opts := a.optionsFor(it)
+	opts.Force = true
+	n := a.startWithOptions(it.url, opts, nil)
+	n.title, n.titled, n.thumbURL, n.thumbRef = it.title, it.titled, it.thumbURL, it.thumbRef
 }
 
 // remove takes a row off the list; the file stays.
@@ -722,53 +810,92 @@ func (a *App) remove(it *item) {
 	if it.status.active() {
 		a.stop(it)
 	}
-	for i, x := range a.items {
-		if x == it {
-			a.items = append(a.items[:i], a.items[i+1:]...)
-			break
-		}
-	}
+	a.dropRow(it)
 	if !it.status.active() {
-		when, path, u, errMsg := it.fromLib, it.path, it.url, it.errMsg
-		go store.RemoveWhere(func(d store.Download) bool {
-			if !when.IsZero() && d.Time.Equal(when) {
-				return true
-			}
-			if path != "" && d.Path == path {
-				return true
-			}
-			return path == "" && d.Status == "failed" && d.URL == u && d.Error == errMsg
-		})
+		a.forget(it)
 	}
 	a.syncRuntimeState()
+	a.queueChanged()
 }
 
-func (a *App) deleteFile(it *item) {
-	if it.path != "" {
-		if err := os.Remove(it.path); err != nil && !os.IsNotExist(err) {
-			a.toasts = append(a.toasts, "Couldn't delete file: "+err.Error())
-			return
+// dropRow makes a new list without the row: the view may be drawing the old.
+func (a *App) dropRow(it *item) {
+	if i := slices.Index(a.items, it); i >= 0 {
+		a.items = slices.Concat(a.items[:i], a.items[i+1:])
+	}
+}
+
+// forget removes the library's entry of a finished or failed row.
+func (a *App) forget(it *item) {
+	if it.status != stDone && it.status != stFailed {
+		return
+	}
+	go store.RemoveWhere(libraryEntry(it))
+}
+
+// libraryEntry tells the library's entry of a finished or failed row from
+// all others, such as an earlier download to the same file, or the next try.
+func libraryEntry(it *item) func(store.Download) bool {
+	if from := it.fromLib; !from.IsZero() {
+		return func(d store.Download) bool { return d.Time.Equal(from) }
+	}
+	// Written while the row ran, which is over by now.
+	since, until := it.when, time.Now()
+	done, path, u, errMsg := it.status == stDone, it.path, it.url, it.errMsg
+	return func(d store.Download) bool {
+		if d.Time.Before(since) || d.Time.After(until) {
+			return false
 		}
+		if done {
+			return path != "" && d.Path == path
+		}
+		return d.Status == "failed" && d.URL == u && d.Error == errMsg
 	}
-	a.remove(it)
-	a.toasts = append(a.toasts, "Deleted "+it.title)
 }
 
-// clearFinished removes every row that's no longer running; files stay.
-func (a *App) clearFinished() {
-	keep := a.items[:0]
-	var cleared []struct {
-		url, path, err string
-		when           time.Time
+// deleteFile moves a row's file to the trash and takes the row off the list.
+func (a *App) deleteFile(it *item) {
+	path := it.path
+	if path == "" {
+		a.remove(it)
+		return
 	}
+	go func() {
+		_, err := os.Stat(path)
+		gone := errors.Is(err, fs.ErrNotExist)
+		if !gone {
+			err = mygo.Shell.TrashItem(path)
+		}
+		a.update(func() { a.fileDeleted(it, path, gone, err) })
+	}()
+}
+
+// fileDeleted says how deleteFile went; gone is whether the file wasn't
+// there to begin with.
+func (a *App) fileDeleted(it *item, path string, gone bool, err error) {
+	name := "“" + filepath.Base(path) + "”"
+	switch {
+	case gone:
+		a.remove(it)
+		a.toasts = append(a.toasts, name+" was already gone")
+	case err != nil:
+		a.toasts = append(a.toasts, "Couldn't move the file to the "+trashName()+": "+err.Error())
+	default:
+		a.remove(it)
+		a.toasts = append(a.toasts, "Moved "+name+" to the "+trashName())
+	}
+}
+
+// clearFinished removes every row that's done or failed; files stay, and so
+// do paused downloads.
+func (a *App) clearFinished() {
+	var keep []*item
+	var cleared []func(store.Download) bool
 	for _, it := range a.items {
-		if it.status.active() {
+		if it.status.active() || it.status == stStopped {
 			keep = append(keep, it)
 		} else {
-			cleared = append(cleared, struct {
-				url, path, err string
-				when           time.Time
-			}{it.url, it.path, it.errMsg, it.fromLib})
+			cleared = append(cleared, libraryEntry(it))
 		}
 	}
 	a.items = keep
@@ -777,48 +904,80 @@ func (a *App) clearFinished() {
 		return
 	}
 	go store.RemoveWhere(func(d store.Download) bool {
-		for _, c := range cleared {
-			if !c.when.IsZero() && d.Time.Equal(c.when) {
-				return true
-			}
-			if c.path != "" && d.Path == c.path {
-				return true
-			}
-			if c.path == "" && d.Status == "failed" && d.URL == c.url && d.Error == c.err {
-				return true
-			}
-		}
-		return false
+		return slices.ContainsFunc(cleared, func(is func(store.Download) bool) bool { return is(d) })
 	})
 }
 
+// stopAll stops everything that runs. Recordings of live streams are saved;
+// calling it again while they are leaves them to it.
 func (a *App) stopAll() {
 	for _, it := range a.items {
-		if it.status.active() && it.job != nil {
-			it.job.stop()
+		if !it.status.active() || it.job == nil {
+			continue
 		}
+		if it.live && !it.job.stopped.Swap(true) {
+			it.status, it.stage = stProcessing, "Saving recording"
+		}
+		it.job.stop()
 	}
 }
 
-func (a *App) confirmQuit(win *mygo.Window, active int) {
+// beforeQuit lets the app quit, or holds it back and reports whether to ask
+// first. Quitting again while the question is up, or while recordings are
+// being saved, changes nothing.
+func (a *App) beforeQuit(e *mygo.QuitEvent) (ask bool) {
+	if a.quitting || e.SessionEnding || a.activeCount() == 0 {
+		a.stopAll()
+		a.saveQueue()
+		a.releasePower()
+		return false
+	}
+	e.PreventDefault()
+	ask = !a.quitAsked
+	a.quitAsked = true
+	return ask
+}
+
+func (a *App) confirmQuit(win *mygo.Window, active, live int) {
+	msg := count(active, "download") + " still running"
+	detail := "They stay in the list, paused, and pick up where they left off."
+	if live > 0 {
+		detail = "Recordings of live streams are saved first. Other downloads stay in the list, paused."
+	}
 	res, err := mygo.Dialog.Message(mygo.MessageOptions{
 		Parent:             win,
 		Type:               mygo.MessageWarning,
-		Message:            fmt.Sprintf("%d downloads are still running", active),
-		Detail:             "Quit anyway? They pick up where they left off when you download them again.",
+		Message:            msg,
+		Detail:             detail,
 		Buttons:            []string{"Cancel", "Quit"},
 		DestructiveButtons: []int{1},
 	})
 	if err != nil || res.Button != 1 {
+		mygo.RunOnMain(func() { a.quitAsked = false })
 		return
 	}
 	mygo.RunOnMain(func() {
-		a.quitting = true
 		a.stopAll()
-		a.releasePower()
+		if a.win != nil {
+			a.win.Invalidate()
+		}
 	})
-	time.Sleep(300 * time.Millisecond) // let parts be written
-	mygo.App.Quit()
+	// Let parts be written, and recordings be turned into files.
+	wait := 3 * time.Second
+	if live > 0 {
+		wait = 30 * time.Second
+	}
+	for end := time.Now().Add(wait); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+		left := 0
+		mygo.RunOnMain(func() { left = a.activeCount() })
+		if left == 0 {
+			break
+		}
+	}
+	mygo.RunOnMain(func() {
+		a.quitAsked, a.quitting = false, true
+		mygo.App.Quit()
+	})
 }
 
 // offerClipboard suggests a link that was just copied.
@@ -850,7 +1009,7 @@ func (a *App) offerClipboard() {
 }
 
 func (a *App) handleDroppedFiles(paths []string) {
-	added := 0
+	var text strings.Builder
 	for _, p := range paths {
 		fi, err := os.Stat(p)
 		if err != nil || fi.IsDir() || fi.Size() > 2<<20 {
@@ -860,13 +1019,14 @@ func (a *App) handleDroppedFiles(paths []string) {
 		if err != nil {
 			continue
 		}
-		added += a.download(string(b))
+		text.Write(b)
+		text.WriteByte('\n')
 	}
-	if added > 0 {
-		a.toasts = append(a.toasts, fmt.Sprintf("Started %d download(s) from dropped file", added))
-	} else {
-		a.toasts = append(a.toasts, "Drop a text file containing web links to queue them")
+	if len(links(text.String())) == 0 {
+		a.toasts = append(a.toasts, "Drop a text file with web links in it to download them")
+		return
 	}
+	a.toasts = append(a.toasts, startedText(a.download(text.String())))
 }
 
 // ---- events from the engine -------------------------------------------------------------
@@ -895,14 +1055,28 @@ func (a *App) apply(jobID int64, e dui.Event) {
 				j = parent.job
 			}
 		}
-		it = &item{key: a.newKey(), taskID: e.Task, url: e.URL, title: shortLink(e.URL), status: stLooking, when: time.Now(), frac: -1, job: j}
-		a.items = append([]*item{it}, a.items...)
+		it = &item{key: a.newKey(), taskID: e.Task, url: e.URL, title: shortLink(e.URL), status: stLooking, when: time.Now(), frac: -1, job: j,
+			playlist: e.Playlist, index: e.Index}
+		// Below the items before it, so a playlist reads and runs top to bottom.
+		at := 0
+		for i, x := range a.items {
+			if j != nil && x.job == j {
+				at = i + 1
+			}
+		}
+		a.items = slices.Insert(slices.Clone(a.items), at, it)
 		a.byTask[k] = it
 	}
 	if it.taskID == 0 {
 		it.taskID = e.Task
 	}
 	switch e.Kind {
+	case "waiting":
+		it.status = stWaiting
+		return
+	case "looking":
+		it.status = stLooking
+		return
 	case "info":
 		if !it.titled {
 			it.title = e.Title
@@ -930,9 +1104,12 @@ func (a *App) apply(jobID int64, e dui.Event) {
 		}
 		it.stage = ""
 		delete(a.byTask, k)
-		a.notifyDone(it)
+		if !it.skipped {
+			a.notify("Downloaded", it)
+		}
 	case "error":
 		it.status, it.errMsg = stFailed, e.Error
+		a.notify("Download failed", it)
 		if e.Title != "" && !it.titled {
 			it.title = e.Title
 		}
@@ -947,24 +1124,33 @@ func (a *App) apply(jobID int64, e dui.Event) {
 	case "playlist":
 		// The playlist's own row gives way to its items' rows.
 		a.toasts = append(a.toasts, fmt.Sprintf("%s: downloading %d of %d items", e.Title, e.Downloaded, e.Total))
-		for i, x := range a.items {
-			if x == it {
-				a.items = append(a.items[:i], a.items[i+1:]...)
-				break
-			}
-		}
+		a.dropRow(it)
 		delete(a.byTask, k)
 	}
 	a.syncRuntimeState()
+	if e.Kind != "progress" && e.Kind != "process" {
+		a.queueChanged()
+	}
 }
 
-func (a *App) notifyDone(it *item) {
-	if it.skipped || a.win == nil || a.win.IsFocused() || !mygo.NotificationsSupported() {
+// notify tells how a download ended when the window isn't there to show it.
+func (a *App) notify(title string, it *item) {
+	if !mygo.App.IsReady() || (a.win != nil && a.win.IsFocused()) || !mygo.NotificationsSupported() {
 		return
 	}
-	n := mygo.NewNotification(mygo.NotificationOptions{Title: "Downloaded", Body: it.title})
+	n := mygo.NewNotification(mygo.NotificationOptions{Title: title, Body: it.title})
 	path := it.path
-	n.OnClick(func() { mygo.Shell.ShowItemInFolder(path) })
+	n.OnClick(func() {
+		if it.status == stDone && path != "" {
+			mygo.Shell.ShowItemInFolder(path)
+			return
+		}
+		a.openWindow()
+		a.page = "downloads"
+		if a.win != nil {
+			a.win.Invalidate()
+		}
+	})
 	go n.Show()
 }
 
@@ -981,13 +1167,14 @@ func (a *App) wantThumb(it *item) {
 	}
 	u := it.thumbURL
 	ref := it.thumbRef
+	client := a.client
 	fetch := func(withRef bool) bool {
 		var data []byte
 		var err error
 		if withRef {
-			data, err = a.client.getWithReferer(u, ref)
+			data, err = client.getWithReferer(u, ref)
 		} else {
-			data, err = a.client.get(u)
+			data, err = client.get(u)
 		}
 		if err != nil {
 			return false
@@ -1048,9 +1235,8 @@ func (a *App) subscribe(link string, audio bool) {
 		_, _, _ = syncBrowserCookies()
 		r, err := core.New(&s, core.Options{Source: "subs"}, &dui.Collector{})
 		var sub store.Subscription
-		var n int
 		if err == nil {
-			sub, n, err = r.Subscribe(context.Background(), link, audio, false)
+			sub, _, err = r.Subscribe(context.Background(), link, audio, false)
 		}
 		subs, _ := store.Subscriptions()
 		a.update(func() {
@@ -1061,23 +1247,26 @@ func (a *App) subscribe(link string, audio bool) {
 				return
 			}
 			a.subLink = ""
-			a.toasts = append(a.toasts, fmt.Sprintf("Subscribed to %s (%d items). New ones download as they come.", sub.Title, n))
+			a.toasts = append(a.toasts, fmt.Sprintf("Subscribed to %s. New items download as they come.", sub.Title))
 		})
 	}()
 }
 
-func (a *App) unsubscribe(i int) {
-	_, err := core.Unsubscribe(fmt.Sprint(i + 1))
-	subs, _ := store.Subscriptions()
-	a.subs = subs
+// unsubscribe goes by link: the list on disk may have changed since.
+func (a *App) unsubscribe(sub store.Subscription) {
+	_, err := core.Unsubscribe(sub.URL)
+	a.subs, _ = store.Subscriptions()
 	if err != nil {
 		a.toasts = append(a.toasts, err.Error())
+		return
 	}
+	a.toasts = append(a.toasts, "Unsubscribed from "+firstNonEmpty(sub.Title, shortLink(sub.URL)))
 }
 
 // checkSubs downloads what's new in every subscription; the downloads show
-// in the list like any other.
-func (a *App) checkSubs() {
+// in the list like any other. asked is whether the user wants to hear that
+// there's nothing new.
+func (a *App) checkSubs(asked bool) {
 	if a.checking || len(a.subs) == 0 {
 		return
 	}
@@ -1090,13 +1279,17 @@ func (a *App) checkSubs() {
 	go func() {
 		_, _, _ = syncBrowserCookies()
 		total := 0
+		var failed []string
+		var lastErr error
 		for _, sub := range subs {
 			ctx, cancel := context.WithCancel(context.Background())
-			opts := core.Options{Audio: sub.Audio, Source: "subs"}
-			j := &job{id: a.jobSeq.Add(1), url: sub.URL, opts: opts, cancel: cancel, discard: make(chan struct{})}
+			// All of it said, as trying an item again goes by these alone.
+			opts := core.Options{Audio: sub.Audio || s.DownloadAs == "audio", Quality: s.Quality, SubLangs: s.Subs, SubFormat: s.SubFormat, Source: "subs"}
+			j := &job{id: a.jobSeq.Add(1), url: sub.URL, opts: opts, batch: true, cancel: cancel, discard: make(chan struct{})}
 			r, err := core.New(&s, opts, &reporter{a: a, job: j.id})
 			if err != nil {
 				cancel()
+				failed, lastErr = append(failed, firstNonEmpty(sub.Title, shortLink(sub.URL))), err
 				continue
 			}
 			r.ShareLimit(sem)
@@ -1114,6 +1307,9 @@ func (a *App) checkSubs() {
 			a.update(func() {
 				delete(a.jobs, j.id)
 			})
+			if cr.Err != nil {
+				failed, lastErr = append(failed, firstNonEmpty(sub.Title, shortLink(sub.URL))), cr.Err
+			}
 			total += cr.New
 		}
 		fresh, _ := store.Subscriptions()
@@ -1121,7 +1317,13 @@ func (a *App) checkSubs() {
 			a.checking = false
 			a.lastCheck = time.Now()
 			a.subs = fresh
-			if total == 0 {
+			switch {
+			case !asked:
+			case len(failed) == 1:
+				a.toasts = append(a.toasts, "Couldn't check "+failed[0]+": "+friendlyError(lastErr.Error()))
+			case len(failed) > 1:
+				a.toasts = append(a.toasts, fmt.Sprintf("Couldn't check %d of %s", len(failed), count(len(subs), "subscription")))
+			case total == 0:
 				a.toasts = append(a.toasts, "Subscriptions: nothing new")
 			}
 		})
@@ -1133,22 +1335,94 @@ func (a *App) checkSubsEvery(d time.Duration) {
 	defer t.Stop()
 	for range t.C {
 		mygo.RunOnMain(func() {
-			a.ensureSem()
-			a.checkSubs()
+			a.checkSubs(false)
 		})
 	}
 }
 
 // ---- settings and FFmpeg -------------------------------------------------------------------
 
+// reloadShared picks up what the downit command changed meanwhile.
+func (a *App) reloadShared() {
+	was := *a.settings
+	go func() {
+		s, err := config.Load()
+		subs, serr := store.Subscriptions()
+		mygo.RunOnMain(func() {
+			// Settings changed here meanwhile are newer than what was read.
+			if err != nil || *a.settings != was {
+				s = nil
+			}
+			if serr != nil {
+				subs = a.subs
+			}
+			if a.takeShared(s, subs) && a.win != nil {
+				a.win.Invalidate()
+			}
+		})
+	}()
+}
+
+// takeShared puts settings (nil for none) and subscriptions read from disk
+// to use, and reports whether they changed anything.
+func (a *App) takeShared(s *config.Settings, subs []store.Subscription) bool {
+	changed := false
+	if s != nil && *s != *a.settings {
+		before := *a.settings
+		*a.settings = *s
+		a.settingsChanged(before)
+		a.applySettings()
+		changed = true
+	}
+	if !a.subBusy && !a.checking && (len(subs) > 0 || len(a.subs) > 0) && !reflect.DeepEqual(subs, a.subs) {
+		a.subs = subs
+		changed = true
+	}
+	return changed
+}
+
+// settingsChanged brings the window in line with settings that were before:
+// the choices above the list start from them, and what is being typed into
+// a field gives way to its new value.
+func (a *App) settingsChanged(before config.Settings) {
+	s := a.settings
+	if s.DownloadAs != before.DownloadAs {
+		a.audioIdx = 0
+		if s.DownloadAs == "audio" {
+			a.audioIdx = 1
+		}
+	}
+	if s.Quality != before.Quality {
+		a.quality = s.Quality
+	}
+	if s.Subs != before.Subs {
+		a.subLangs = s.Subs
+	}
+	if s.Rate != before.Rate {
+		a.rateDraft, a.rateErr = nil, ""
+	}
+	if s.Proxy != before.Proxy {
+		a.proxyDraft, a.proxyErr = nil, ""
+	}
+}
+
 func (a *App) saveSettings() {
 	if err := a.settings.Save(); err != nil {
 		log.Println("settings:", err)
+		a.toasts = append(a.toasts, "Couldn't save the settings: "+err.Error())
 	}
+	a.applySettings()
+}
+
+// applySettings puts changed settings to use.
+func (a *App) applySettings() {
 	if a.limiter != nil {
 		if rateBytes, err := netx.ParseRate(a.settings.Rate); err == nil {
 			a.limiter.SetRate(rateBytes)
 		}
+	}
+	if a.client != nil && a.client.proxy != a.settings.Proxy {
+		a.client = newHTTPClient(a.settings.Proxy)
 	}
 	a.syncRuntimeState()
 }
@@ -1185,8 +1459,9 @@ func (a *App) installFFmpeg() {
 }
 
 func (a *App) chooseFolder() {
+	win := a.win
 	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: a.win, Title: "Save downloads to", Directory: true})
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "Save downloads to", Directory: true})
 		if err != nil || len(paths) == 0 {
 			return
 		}
@@ -1198,8 +1473,9 @@ func (a *App) chooseFolder() {
 }
 
 func (a *App) chooseCookies() {
+	win := a.win
 	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: a.win, Title: "Choose a cookie file (Netscape format, cookies.txt)"})
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "Choose a cookie file (Netscape format, cookies.txt)"})
 		if err != nil || len(paths) == 0 {
 			return
 		}
@@ -1230,4 +1506,10 @@ func shortLink(u string) string {
 	return s
 }
 
-func exists(p string) bool { _, err := os.Stat(p); return err == nil }
+// count says "1 download" or "2 downloads".
+func count(n int, noun string) string {
+	if n != 1 {
+		noun += "s"
+	}
+	return fmt.Sprintf("%d %s", n, noun)
+}

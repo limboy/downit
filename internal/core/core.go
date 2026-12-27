@@ -39,6 +39,7 @@ type Options struct {
 	SubFormat      string
 	SponsorsRemove string
 	SponsorsMark   string
+	SponsorsKeep   bool // keep sponsors, whatever the settings say
 	Name           string
 	CookieFile     string
 	NoCookies      bool
@@ -52,6 +53,8 @@ type Options struct {
 	Source         string // cli | subs | mcp | app
 	MaxItems       int    // 0 = no limit
 	PublicOnly     bool   // refuse links to this computer or network
+	Playlist       string // the playlist a single link came from, for its file name and folder
+	Index          int    // its place in Playlist
 }
 
 // UsageError is a mistake in how the command was called (exit code 2).
@@ -152,6 +155,7 @@ func New(s *config.Settings, o Options, rep ui.Reporter) (*Runner, error) {
 		}
 	}
 	switch {
+	case o.SponsorsKeep:
 	case o.SponsorsRemove != "" && o.SponsorsMark != "":
 		return nil, usagef("use --sponsors-remove or --sponsors-mark, not both")
 	case o.SponsorsRemove != "":
@@ -374,18 +378,57 @@ func (r *Runner) Run(ctx context.Context, urls []string) []Result {
 // RunTargets downloads items that are already known (subscriptions).
 func (r *Runner) RunTargets(ctx context.Context, ts []Target) []Result {
 	var wg sync.WaitGroup
-	for _, t := range ts {
-		wg.Add(1)
-		go func(t Target) {
-			defer wg.Done()
-			r.record(r.item(ctx, int(r.seq.Add(1)), t))
-		}(t)
-	}
+	r.runBatch(ctx, ts, &wg)
 	wg.Wait()
 	return r.results
 }
 
-func (r *Runner) acquire(ctx context.Context) bool {
+// runBatch starts items that take their turns in the order given.
+func (r *Runner) runBatch(ctx context.Context, ts []Target, wg *sync.WaitGroup) {
+	turn := make(chan struct{})
+	close(turn)
+	for _, t := range ts {
+		task := int(r.seq.Add(1))
+		// Known before it's announced, so whoever hears of it can cancel it.
+		tctx, untrack := r.track(ctx, task)
+		r.Rep.Emit(ui.Event{Kind: "start", Task: task, URL: t.URL, Playlist: t.Playlist, Index: t.Index})
+		next := make(chan struct{})
+		wg.Add(1)
+		go func(t Target, turn <-chan struct{}, next chan<- struct{}) {
+			defer wg.Done()
+			defer untrack()
+			r.record(r.item(tctx, task, t, turn, next))
+		}(t, turn, next)
+		turn = next
+	}
+}
+
+// track gives a task a context that CancelTask cancels, until untrack.
+func (r *Runner) track(ctx context.Context, task int) (tctx context.Context, untrack func()) {
+	tctx, cancel := context.WithCancel(ctx)
+	r.mu.Lock()
+	r.taskCancels[task] = cancel
+	r.mu.Unlock()
+	return tctx, func() {
+		cancel()
+		r.mu.Lock()
+		delete(r.taskCancels, task)
+		r.mu.Unlock()
+	}
+}
+
+// acquire waits for one of the slots of downloads at once, and says so
+// ("waiting") when none is free.
+func (r *Runner) acquire(ctx context.Context, task int, u string) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	select {
+	case r.sem <- struct{}{}:
+		return true
+	default:
+	}
+	r.Rep.Emit(ui.Event{Kind: "waiting", Task: task, URL: u})
 	select {
 	case r.sem <- struct{}{}:
 		return true
@@ -394,16 +437,35 @@ func (r *Runner) acquire(ctx context.Context) bool {
 	}
 }
 
+// acquireInTurn is acquire after turn closes; it closes next once this item
+// has its slot, or gave up on it.
+func (r *Runner) acquireInTurn(ctx context.Context, task int, u string, turn <-chan struct{}, next chan<- struct{}) bool {
+	select {
+	case <-turn:
+	default:
+		r.Rep.Emit(ui.Event{Kind: "waiting", Task: task, URL: u})
+		select {
+		case <-turn:
+		case <-ctx.Done():
+			go func() { <-turn; close(next) }()
+			return false
+		}
+	}
+	defer close(next)
+	return r.acquire(ctx, task, u)
+}
+
 func (r *Runner) release() { <-r.sem }
 
 func (r *Runner) runURL(ctx context.Context, u string, wg *sync.WaitGroup) {
 	task := int(r.seq.Add(1))
 	r.Rep.Emit(ui.Event{Kind: "start", Task: task, URL: u})
-	if !r.acquire(ctx) {
+	if !r.acquire(ctx, task, u) {
 		r.Rep.Emit(ui.Event{Kind: "stopped", Task: task, URL: u})
 		r.record(Result{URL: u, Stopped: true, Err: ctx.Err()})
 		return
 	}
+	r.Rep.Emit(ui.Event{Kind: "looking", Task: task, URL: u})
 	m, err := r.extract(ctx, u)
 	r.release()
 	if err != nil {
@@ -411,7 +473,9 @@ func (r *Runner) runURL(ctx context.Context, u string, wg *sync.WaitGroup) {
 		return
 	}
 	if !m.IsPlaylist {
-		r.record(r.item(ctx, task, Target{URL: u, Media: m}))
+		tctx, untrack := r.track(ctx, task)
+		defer untrack()
+		r.record(r.item(tctx, task, Target{URL: u, Media: m, Playlist: r.O.Playlist, Index: r.O.Index}, nil, nil))
 		return
 	}
 	// A playlist: its own line ends here and each chosen item gets one.
@@ -431,13 +495,7 @@ func (r *Runner) runURL(ctx context.Context, u string, wg *sync.WaitGroup) {
 		return
 	}
 	r.Rep.Emit(ui.Event{Kind: "playlist", Task: task, URL: u, Title: m.Title, Downloaded: int64(len(chosen)), Total: int64(len(entries))})
-	for _, t := range chosen {
-		wg.Add(1)
-		go func(t Target) {
-			defer wg.Done()
-			r.record(r.item(ctx, int(r.seq.Add(1)), t))
-		}(t)
-	}
+	r.runBatch(ctx, chosen, wg)
 }
 
 func (r *Runner) extract(ctx context.Context, u string) (*media.Media, error) {
@@ -454,38 +512,33 @@ func (r *Runner) fail(task int, u, title string, err error) {
 }
 
 // item downloads one media item. Playlist results are recorded by the caller.
-func (r *Runner) item(ctx context.Context, task int, t Target) Result {
-	tctx, cancel := context.WithCancel(ctx)
-	r.mu.Lock()
-	r.taskCancels[task] = cancel
-	r.mu.Unlock()
-	defer func() {
-		cancel()
-		r.mu.Lock()
-		delete(r.taskCancels, task)
-		r.mu.Unlock()
-	}()
-
-	if t.Media == nil {
-		r.Rep.Emit(ui.Event{Kind: "start", Task: task, URL: t.URL})
+// An item of a batch waits for turn, and closes next when the one after it
+// may take its place in line; both are nil for a link on its own.
+func (r *Runner) item(ctx context.Context, task int, t Target, turn <-chan struct{}, next chan<- struct{}) Result {
+	ok := false
+	if turn != nil {
+		ok = r.acquireInTurn(ctx, task, t.URL, turn, next)
+	} else {
+		ok = r.acquire(ctx, task, t.URL)
 	}
-	if !r.acquire(tctx) {
+	if !ok {
 		r.Rep.Emit(ui.Event{Kind: "stopped", Task: task, URL: t.URL})
-		return Result{URL: t.URL, Stopped: true, Err: tctx.Err()}
+		return Result{URL: t.URL, Stopped: true, Err: ctx.Err()}
 	}
 	defer r.release()
 	began := time.Now()
 	m := t.Media
 	if m == nil {
+		r.Rep.Emit(ui.Event{Kind: "looking", Task: task, URL: t.URL})
 		var err error
-		if m, err = r.extract(tctx, t.URL); err != nil {
+		if m, err = r.extract(ctx, t.URL); err != nil {
 			return r.failItem(task, t.URL, "", err)
 		}
 		if m.IsPlaylist {
 			return r.failItem(task, t.URL, m.Title, fmt.Errorf("this item is itself a playlist; download it on its own"))
 		}
 	}
-	res, err := r.download(tctx, task, t, m, began)
+	res, err := r.download(ctx, task, t, m, began)
 	if err != nil {
 		return r.failItem(task, t.URL, m.Title, err)
 	}

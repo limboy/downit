@@ -3,12 +3,12 @@ package app
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
-	"downit/internal/core"
 	"downit/internal/extract"
 	dui "downit/internal/ui"
 )
@@ -29,16 +29,8 @@ func (a *App) view(c *ui.Context) {
 		a.page = "subs"
 	} else if c.Shortcut(ui.Cmd, ui.KeyComma) {
 		a.page = "settings"
-	} else if c.Shortcut(ui.Cmd, ui.KeyF) {
-		a.page = "downloads"
-		a.focusSearch = true
 	} else if c.Shortcut(ui.Cmd, ui.KeyL) {
-		if a.page == "browser" {
-			a.focusAddr = true
-		} else {
-			a.page = "downloads"
-			a.focusLink = true
-		}
+		a.focusEntry()
 	} else if c.Shortcut(ui.Cmd, ui.KeyI) {
 		if a.page == "browser" && a.browserURL != "" {
 			a.openInspect(a.browserURL)
@@ -92,20 +84,20 @@ func (a *App) view(c *ui.Context) {
 	a.inspectModal(c)
 	a.errorDetailsModal(c)
 	a.deleteFileDialog(c)
+	a.unsubscribeDialog(c)
 }
 
 // ---- downloads ---------------------------------------------------------------------------
 
 func (a *App) visibleItems() []*item {
-	q := strings.ToLower(strings.TrimSpace(a.search))
-	if a.filterMode == 0 && q == "" {
+	if a.filterMode == 0 {
 		return a.items
 	}
 	var out []*item
 	for _, it := range a.items {
 		switch a.filterMode {
 		case 1:
-			if !it.status.active() {
+			if !it.status.active() && it.status != stStopped {
 				continue
 			}
 		case 2:
@@ -113,15 +105,7 @@ func (a *App) visibleItems() []*item {
 				continue
 			}
 		case 3:
-			if it.status != stFailed && it.status != stStopped {
-				continue
-			}
-		}
-		if q != "" {
-			if !strings.Contains(strings.ToLower(it.title), q) &&
-				!strings.Contains(strings.ToLower(it.site), q) &&
-				!strings.Contains(strings.ToLower(it.url), q) &&
-				!strings.Contains(strings.ToLower(it.path), q) {
+			if it.status != stFailed {
 				continue
 			}
 		}
@@ -133,8 +117,9 @@ func (a *App) visibleItems() []*item {
 func (a *App) downloadsView(c *ui.Context) {
 	t := c.Theme()
 	// The link field and the choices for what to download.
-	ui.Row(c).Gap(8).Padding(14, 16).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).DragWindow().Children(func() {
-		in := ui.TextInput(c.Key("link"), &a.link).Placeholder("Paste a link…").Label("Link").Grow(1)
+	// In a narrow window the choices go on a line of their own.
+	ui.Row(c).Wrap().Gap(8).Padding(14, 16).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).DragWindow().Children(func() {
+		in := ui.TextInput(c.Key("link"), &a.link).Placeholder("Paste a link…").Label("Link").Grow(1).Basis(220).MinWidth(220)
 		if a.focusLink {
 			a.focusLink = false
 			in.Focus()
@@ -145,92 +130,99 @@ func (a *App) downloadsView(c *ui.Context) {
 			}
 			a.schedulePeek(a.link)
 		}
-		mediaLabel := "Video · " + qualityLabel(a.quality)
-		if a.audioIdx == 1 {
-			af := strings.ToUpper(a.settings.AudioFormat)
-			if af == "" {
-				af = "M4A"
-			}
-			mediaLabel = "Audio (" + af + ")"
-		}
-		ui.PopoverMenuButton(c.Key("media-sel"), mediaLabel, func(m *ui.Menu) {
-			m.Item("Video").Disabled(true)
-			for _, q := range qualities {
-				if m.Item(qualityLabel(q)).Radio(a.audioIdx == 0 && a.quality == q).Chosen() {
-					a.audioIdx = 0
-					a.quality = q
+		ui.Row(c).Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+			mediaLabel := "Video · " + qualityLabel(a.quality)
+			if a.audioIdx == 1 {
+				af := strings.ToUpper(a.settings.AudioFormat)
+				if af == "" {
+					af = "M4A"
 				}
+				mediaLabel = "Audio (" + af + ")"
 			}
-			m.Separator()
-			m.Item("Audio").Disabled(true)
-			af := strings.ToUpper(a.settings.AudioFormat)
-			if af == "" {
-				af = "M4A"
-			}
-			if m.Item("Audio only ("+af+")").Radio(a.audioIdx == 1).Chosen() {
-				a.audioIdx = 1
-			}
-		}).Label("Format").Disabled(a.subsOnly)
+			ui.PopoverMenuButton(c.Key("media-sel"), mediaLabel, func(m *ui.Menu) {
+				m.Item("Video").Disabled(true)
+				for _, q := range qualities {
+					if m.Item(qualityLabel(q)).Radio(a.audioIdx == 0 && a.quality == q).Chosen() {
+						a.audioIdx = 0
+						a.quality = q
+					}
+				}
+				m.Separator()
+				m.Item("Audio").Disabled(true)
+				af := strings.ToUpper(a.settings.AudioFormat)
+				if af == "" {
+					af = "M4A"
+				}
+				if m.Item("Audio only (" + af + ")").Radio(a.audioIdx == 1).Chosen() {
+					a.audioIdx = 1
+				}
+			}).Label("Format").Disabled(a.subsOnly)
 
-		ui.PopoverMenuButton(c.Key("subs-sel"), a.subButtonLabel(), func(m *ui.Menu) {
-			cur := strings.TrimSpace(a.subLangs)
-			if m.Item("Off").Radio(!a.subsOnly && cur == "").Chosen() {
-				a.subsOnly = false
-				a.subLangs = ""
-			}
-			if m.Item("Subtitles only").Checked(a.subsOnly).Chosen() {
-				a.subsOnly = !a.subsOnly
-				if a.subsOnly && strings.TrimSpace(a.subLangs) == "" {
+			ui.PopoverMenuButton(c.Key("subs-sel"), a.subButtonLabel(), func(m *ui.Menu) {
+				cur := strings.TrimSpace(a.subLangs)
+				if m.Item("Off").Radio(!a.subsOnly && cur == "").Chosen() {
+					a.subsOnly = false
+					a.subLangs = ""
+				}
+				if m.Item("Subtitles only").Checked(a.subsOnly).Chosen() {
+					a.subsOnly = !a.subsOnly
+					if a.subsOnly && strings.TrimSpace(a.subLangs) == "" {
+						a.subLangs = "all"
+					}
+				}
+				if !a.subsOnly && a.audioIdx == 0 && a.settings.EmbedSubs {
+					if m.Item("Save beside video").Checked(a.subFiles).Chosen() {
+						a.subFiles = !a.subFiles
+					}
+				}
+				m.Separator()
+				m.Item("Languages").Disabled(true)
+				if m.Item("All languages").Radio(strings.EqualFold(cur, "all")).Chosen() {
 					a.subLangs = "all"
 				}
-			}
-			if !a.subsOnly && a.audioIdx == 0 && a.settings.EmbedSubs {
-				if m.Item("Save beside video").Checked(a.subFiles).Chosen() {
-					a.subFiles = !a.subFiles
+				if m.Item("Auto-captions").Radio(strings.EqualFold(cur, "auto")).Chosen() {
+					a.subLangs = "auto"
 				}
-			}
-			m.Separator()
-			m.Item("Languages").Disabled(true)
-			if m.Item("All languages").Radio(strings.EqualFold(cur, "all")).Chosen() {
-				a.subLangs = "all"
-			}
-			if m.Item("Auto-captions").Radio(strings.EqualFold(cur, "auto")).Chosen() {
-				a.subLangs = "auto"
-			}
-			if a.peekBusy && len(a.peekSubs) == 0 {
-				m.Separator()
-				m.Item("Checking available subtitles…").Disabled(true)
-			} else if tracks := uniqueSubTracks(a.peekSubs); len(tracks) > 0 {
-				m.Separator()
-				m.Item("Available").Disabled(true)
-				for _, tr := range tracks {
-					lbl := tr.Lang
-					if tr.Name != "" && tr.Name != tr.Lang {
-						lbl += " · " + tr.Name
-					}
-					if tr.Auto {
-						lbl += " (auto)"
-					}
-					if m.Item(lbl).Checked(hasSubLang(a.subLangs, tr.Lang)).Chosen() {
-						a.subLangs = toggleSubLang(a.subLangs, tr.Lang)
+				if a.peekBusy && len(a.peekSubs) == 0 {
+					m.Separator()
+					m.Item("Checking available subtitles…").Disabled(true)
+				} else if tracks := uniqueSubTracks(a.peekSubs); len(tracks) > 0 {
+					m.Separator()
+					m.Item("Available").Disabled(true)
+					for _, tr := range tracks {
+						lbl := tr.Lang
+						if tr.Name != "" && tr.Name != tr.Lang {
+							lbl += " · " + tr.Name
+						}
+						if tr.Auto {
+							lbl += " (auto)"
+						}
+						if m.Item(lbl).Checked(hasSubLang(a.subLangs, tr.Lang)).Chosen() {
+							a.subLangs = toggleSubLang(a.subLangs, tr.Lang)
+						}
 					}
 				}
-			}
-		}).Label("Subtitles")
+			}).Label("Subtitles")
 
-		hasLinks := len(links(a.link)) > 0
-		if ui.Button(c.Key("inspect"), "Inspect").Disabled(!hasLinks).Tooltip("Choose format, playlist items, section or subtitles (⌘I)").Clicked() {
-			a.openInspect(a.link)
-		}
-		go1 := ui.PrimaryButton(c.Key("go"), "Download").Disabled(!hasLinks)
-		if go1.Clicked() || in.Submitted() {
-			if n := a.download(a.link); n > 0 {
-				a.link = ""
-				a.schedulePeek("")
-			} else {
-				c.Toast("That isn't a link")
+			hasLinks := len(links(a.link)) > 0
+			if ui.Button(c.Key("inspect"), "Inspect").Disabled(!hasLinks).Tooltip("Choose format, playlist items, section or subtitles (⌘I)").Clicked() {
+				a.openInspect(a.link)
 			}
-		}
+			go1 := ui.PrimaryButton(c.Key("go"), "Download").Disabled(!hasLinks)
+			if go1.Clicked() || in.Submitted() {
+				switch n := len(links(a.link)); {
+				case n > 0:
+					started, running := a.download(a.link)
+					if running > 0 || n > 1 {
+						c.Toast(startedText(started, running))
+					}
+					a.link = ""
+					a.schedulePeek("")
+				case strings.TrimSpace(a.link) != "":
+					c.Toast("That isn't a link. Links start with https://")
+				}
+			}
+		})
 	})
 
 	// A link that was just copied, offered with one click.
@@ -244,7 +236,9 @@ func (a *App) downloadsView(c *ui.Context) {
 				a.openInspect(offer)
 			}
 			if ui.Button(c.Key("offer-go"), "Download").Clicked() {
-				a.start(offer, a.audioIdx == 1, a.quality, nil)
+				if !a.start(offer) {
+					c.Toast(startedText(0, 1))
+				}
 				a.clipOffer = ""
 			}
 			if a.iconButton(c, "offer-no", icClose, "Dismiss") {
@@ -253,15 +247,14 @@ func (a *App) downloadsView(c *ui.Context) {
 		})
 	}
 
-	// Filter and search bar when there are downloads.
+	// Filters and clearing, when there are downloads.
 	if len(a.items) > 0 {
 		ui.Row(c).Gap(10).Padding(8, 16).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
 			ui.Segmented(c.Key("flt-mode"), &a.filterMode, "All", "Active", "Done", "Failed")
 			ui.Row(c).Grow(1)
-			sf := ui.SearchField(c.Key("flt-search"), &a.search).Placeholder("Search downloads… (⌘F)").Width(220)
-			if a.focusSearch {
-				a.focusSearch = false
-				sf.Focus()
+			finished := slices.ContainsFunc(a.items, func(it *item) bool { return it.status == stDone || it.status == stFailed })
+			if ui.Button(c.Key("clear"), "Clear Finished").Disabled(!finished).Tooltip("Take done and failed downloads off the list; files stay").Clicked() {
+				a.clearFinished()
 			}
 		})
 	}
@@ -278,59 +271,69 @@ func (a *App) downloadsView(c *ui.Context) {
 		dropZone.Border(2, t.Accent)
 	}
 	dropZone.Children(func() {
+		if len(a.items) == 0 {
+			a.emptyState(c)
+			return
+		}
 		ui.List(c.Key("items"), &a.list, len(vis), func(i int) {
 			a.row(c, vis[i])
 		}).Grow(1).Children(func() {
-			if len(a.items) == 0 {
-				a.emptyState(c)
-			} else if len(vis) == 0 {
+			if len(vis) == 0 {
 				ui.Column(c).Fill().Center().Gap(8).Padding(32).Children(func() {
-					ui.Icon(c, icSearch).FontSize(28).TextColor(t.TextMuted)
+					ui.Icon(c, icDownload).FontSize(28).TextColor(t.TextMuted)
 					ui.Text(c, "No matching downloads").Bold()
-					if ui.Button(c.Key("flt-reset"), "Clear Filter").Clicked() {
+					if ui.Button(c.Key("flt-reset"), "Show All").Clicked() {
 						a.filterMode = 0
-						a.search = ""
 					}
 				})
 			}
 		})
 	})
 
-	// Footer: counts and clearing.
+	// Footer: counts, and what goes for all of them.
 	active := a.activeCount()
-	finished := len(a.items) - active
-	failedCount := 0
+	paused, failed := 0, 0
 	for _, it := range a.items {
-		if it.status == stFailed {
-			failedCount++
+		switch it.status {
+		case stStopped:
+			paused++
+		case stFailed:
+			failed++
 		}
 	}
+	finished := len(a.items) - active - paused
 	if len(a.items) > 0 {
 		ui.Row(c).Gap(8).Padding(8, 16).AlignItems(ui.Center).BorderWidth(1, 0, 0, 0).BorderColor(t.Border).Children(func() {
-			noun := "downloads"
-			if len(a.items) == 1 {
-				noun = "download"
+			label := count(len(a.items), "download")
+			if active+paused > 0 {
+				var parts []string
+				for _, p := range []struct {
+					n    int
+					what string
+				}{{active, "running"}, {paused, "paused"}, {finished, "finished"}} {
+					if p.n > 0 {
+						parts = append(parts, fmt.Sprintf("%d %s", p.n, p.what))
+					}
+				}
+				label = strings.Join(parts, " · ")
 			}
-			label := fmt.Sprintf("%d %s", len(a.items), noun)
-			if active > 0 {
-				label = fmt.Sprintf("%d running · %d finished", active, finished)
-			}
-			ui.Text(c, label).FontSize(12).TextColor(t.TextMuted).FontFeatures("tnum").Grow(1)
+			ui.Text(c, label).SingleLine().FontSize(12).TextColor(t.TextMuted).FontFeatures("tnum").Grow(1).MinWidth(0)
 			if active > 1 {
-				if ui.Button(c.Key("stop-all"), "Stop All").Clicked() {
+				if ui.Button(c.Key("stop-all"), "Pause All").Clicked() {
 					a.stopAll()
 				}
-			}
-			if failedCount > 0 {
-				if ui.Button(c.Key("retry-failed"), fmt.Sprintf("Retry Failed (%d)", failedCount)).Clicked() {
-					a.retryAllFailed()
+			} else if active == 0 && paused > 1 {
+				if ui.Button(c.Key("resume-all"), "Resume All").Clicked() {
+					a.retryAll(stStopped)
 				}
 			}
-			if ui.Button(c.Key("open-folder"), "Open Folder").Clicked() {
-				go mygo.Shell.OpenPath(a.settings.Folder)
+			if failed > 0 {
+				if ui.Button(c.Key("retry-failed"), fmt.Sprintf("Retry Failed (%d)", failed)).Clicked() {
+					a.retryAll(stFailed)
+				}
 			}
-			if ui.Button(c.Key("clear"), "Clear Finished").Disabled(finished == 0).Clicked() {
-				a.clearFinished()
+			if a.iconButton(c, "open-folder", icFolder, "Open the downloads folder") {
+				go mygo.Shell.OpenPath(a.settings.Folder)
 			}
 		})
 	}
@@ -376,10 +379,21 @@ func (a *App) emptyState(c *ui.Context) {
 		for _, s := range extract.Sites {
 			names = append(names, s.Name)
 		}
-		ui.Text(c, strings.Join(names, " · ")+", and pages that play video plainly.").
+		ui.Text(c, strings.Join(names, " · ")+", and most pages with a plain video.").
 			TextColor(t.TextMuted).TextAlign(ui.Center).MaxWidth(520)
-		ui.Text(c, "Need to sign in or catch an embedded video? Try the Browser tab.").FontSize(12).TextColor(t.TextMuted)
-		ui.Text(c, "Files go to "+a.settings.Folder).FontSize(12).TextColor(t.TextMuted)
+		ui.Text(c, "Need to sign in, or to catch an embedded video? Use the Browser tab.").FontSize(12).TextColor(t.TextMuted).TextAlign(ui.Center)
+		ui.Text(c, "Files go to "+tildePath(a.settings.Folder)).FontSize(12).TextColor(t.TextMuted).TextAlign(ui.Center)
+		if a.ffPath == "" {
+			// Without it the best qualities, which come without sound, are out of reach.
+			ui.Row(c).Gap(12).Margin(8, 0, 0, 0).Padding(10, 14).Radius(8).AlignItems(ui.Center).Background(t.Surface).MaxWidth(520).Children(func() {
+				ui.Text(c, "FFmpeg isn't installed. It joins high-quality video with its sound, and converts files.").FontSize(12).TextColor(t.TextMuted).Grow(1).MinWidth(0)
+				if a.ffBusy {
+					ui.Progress(c, a.ffProgress).Label("Downloading FFmpeg").Width(110)
+				} else if ui.Button(c.Key("empty-ff"), "Install").Clicked() {
+					a.installFFmpeg()
+				}
+			})
+		}
 	})
 }
 
@@ -395,7 +409,7 @@ func (a *App) row(c *ui.Context, it *item) {
 				if m.Item("Open").Chosen() {
 					go mygo.Shell.OpenPath(path)
 				}
-				if m.Item("Show in Finder").Chosen() {
+				if m.Item(revealLabel()).Chosen() {
 					mygo.Shell.ShowItemInFolder(path)
 				}
 				m.Separator()
@@ -410,23 +424,22 @@ func (a *App) row(c *ui.Context, it *item) {
 				mygo.Clipboard.WriteText(it.url)
 				c.Toast("Copied link")
 			}
+			if m.Item("Open in Browser Tab").Chosen() {
+				a.browse(it.url)
+			}
 			if m.Item("Inspect Link…").Chosen() {
 				a.openInspect(it.url)
 			}
 			if it.status == stDone {
 				if m.Item("Download Again").Chosen() {
-					opts := core.Options{Audio: a.audioIdx == 1, Quality: a.quality, Force: true, Source: "app"}
-					if opts.Quality == "best" {
-						opts.Quality = ""
-					}
-					if it.job != nil {
-						opts = it.job.opts
-						opts.Force = true
-					}
-					a.startWithOptions(it.url, opts, nil)
+					a.downloadAgain(it)
 				}
 			} else {
-				if m.Item("Try Again").Chosen() {
+				label := "Try Again"
+				if it.status == stStopped {
+					label = "Resume"
+				}
+				if m.Item(label).Chosen() {
 					a.retry(it)
 				}
 			}
@@ -435,13 +448,13 @@ func (a *App) row(c *ui.Context, it *item) {
 				a.remove(it)
 			}
 			if it.status == stDone && it.path != "" && !it.missing {
-				if m.Item("Delete File…").Chosen() {
+				if m.Item("Move File to " + trashName() + "…").Chosen() {
 					a.deleteAsk = it
 					a.deleteDlg = true
 				}
 			}
 		})
-		if it.status == stDone && it.path != "" && r.DoubleClicked() {
+		if it.status == stDone && it.path != "" && !it.missing && r.DoubleClicked() {
 			go mygo.Shell.OpenPath(it.path)
 		} else if it.status == stFailed && r.DoubleClicked() {
 			a.errModal = it
@@ -455,7 +468,7 @@ func (a *App) row(c *ui.Context, it *item) {
 				ui.Image(c, it.thumb).Size(96, 54).Fit(ui.Cover)
 			} else {
 				ic := icFilm
-				if it.quality == "audio" || isAudioPath(it.path) {
+				if it.quality == "audio" || isAudioPath(it.path) || (it.job != nil && it.job.opts.Audio) {
 					ic = icMusic
 				}
 				ui.Icon(c, ic).FontSize(20).TextColor(t.TextMuted)
@@ -499,7 +512,7 @@ func (a *App) row(c *ui.Context, it *item) {
 					if a.iconButton(c, "open", icPlay, "Open") {
 						go mygo.Shell.OpenPath(it.path)
 					}
-					if a.iconButton(c, "reveal", icFolder, "Show in Finder") {
+					if a.iconButton(c, "reveal", icFolder, revealLabel()) {
 						mygo.Shell.ShowItemInFolder(it.path)
 					}
 				} else {
@@ -512,7 +525,11 @@ func (a *App) row(c *ui.Context, it *item) {
 					a.errModal = it
 					a.errOpen = true
 				}
-				if a.iconButton(c, "retry", icRetry, "Try again (picks up where it stopped)") {
+				ic, label := icRetry, "Try again (picks up where it stopped)"
+				if it.status == stStopped {
+					ic, label = icDownload, "Resume"
+				}
+				if a.iconButton(c, "retry", ic, label) {
 					a.retry(it)
 				}
 			}
@@ -530,18 +547,32 @@ func (a *App) errorDetailsModal(c *ui.Context) {
 	}
 	t := c.Theme()
 	it := a.errModal
+	msg := friendlyError(it.errMsg)
 	ui.Modal(c, &a.errOpen, func() {
 		ui.Column(c).Width(480).Gap(10).Children(func() {
 			ui.Text(c, "Download Failed").FontSize(16).Bold()
 			ui.Text(c, it.title).Bold().SingleLine()
 			ui.Text(c, it.url).FontSize(11).TextColor(t.TextMuted).SingleLine()
 			ui.Scroll(c.Key("err-scroll")).MaxHeight(180).Padding(10).Radius(8).Background(t.Surface).Children(func() {
-				ui.Text(c, it.errMsg).TextColor(t.Danger)
+				ui.Text(c, msg).TextColor(t.Danger)
 			})
 			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
 				if ui.Button(c.Key("err-cp"), "Copy Error").Clicked() {
 					mygo.Clipboard.WriteText(it.url + "\n" + it.errMsg)
 					c.Toast("Copied error")
+				}
+				// The way to what the message asks for.
+				switch {
+				case strings.Contains(msg, "in Settings"):
+					if ui.Button(c.Key("err-settings"), "Open Settings").Clicked() {
+						a.errOpen = false
+						a.page = "settings"
+					}
+				case strings.Contains(msg, "Browser tab"):
+					if ui.Button(c.Key("err-browse"), "Open in Browser Tab").Clicked() {
+						a.errOpen = false
+						a.browse(it.url)
+					}
 				}
 				if ui.Button(c.Key("err-close"), "Close").Clicked() {
 					a.errOpen = false
@@ -561,7 +592,7 @@ func (a *App) deleteFileDialog(c *ui.Context) {
 		return
 	}
 	it := a.deleteAsk
-	res := ui.AlertDialog(c, &a.deleteDlg, "Delete file?", "This deletes “"+filepath.Base(it.path)+"” from your disk.", "Cancel", "Delete")
+	res := ui.AlertDialog(c, &a.deleteDlg, "Move the file to the "+trashName()+"?", "“"+filepath.Base(it.path)+"” also leaves the list.", "Cancel", "Move to "+trashName())
 	if res == 1 {
 		a.deleteFile(it)
 		a.deleteAsk = nil
@@ -588,6 +619,10 @@ func (a *App) statusLine(it *item) string {
 		}
 	}
 	switch it.status {
+	case stWaiting:
+		add(it.site)
+		add(it.quality)
+		add("Waiting for other downloads")
 	case stLooking:
 		return "Looking at the link…"
 	case stProcessing:
@@ -625,7 +660,7 @@ func (a *App) statusLine(it *item) string {
 			add(filepath.Base(filepath.Dir(it.path)))
 		}
 	case stFailed:
-		return it.errMsg
+		return friendlyError(it.errMsg)
 	case stStopped:
 		if it.frac >= 0 {
 			return fmt.Sprintf("Paused at %d%%", int(it.frac*100))
@@ -633,10 +668,10 @@ func (a *App) statusLine(it *item) string {
 		if it.done > 0 {
 			return fmt.Sprintf("Paused at %s", dui.Bytes(it.done))
 		}
-		return "Paused. Try again to pick up where it left off."
+		return "Paused"
 	}
 	if it.note != "" && it.status != stDone {
-		add(it.note)
+		add(friendlyError(it.note))
 	}
 	return strings.Join(parts, " · ")
 }

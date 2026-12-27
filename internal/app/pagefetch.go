@@ -14,9 +14,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/egoist/mygo"
 
 	"downit/internal/config"
 	"downit/internal/ff"
@@ -27,7 +30,7 @@ import (
 
 // pageFetchJS fetches u from inside the page, so the request carries what the
 // player's carries: the browser's TLS, its cookies rules, its Referer. It
-// answers base64, as the bridge can only carry text.
+// answers JSON text with the bytes as base64.
 const pageFetchJS = `(async () => {
 	try {
 		const r = await fetch(%q, {redirect: "follow"});
@@ -36,9 +39,9 @@ const pageFetchJS = `(async () => {
 		let bin = "";
 		for (let i = 0; i < s.length; i += 32768)
 			bin += String.fromCharCode.apply(null, s.subarray(i, i + 32768));
-		return {ok: r.ok, status: r.status, b64: btoa(bin)};
+		return JSON.stringify({ok: r.ok, status: r.status, b64: btoa(bin)});
 	} catch (e) {
-		return {ok: false, status: 0, e: String(e && e.message || e)};
+		return JSON.stringify({ok: false, status: 0, e: String(e && e.message || e)});
 	}
 })()`
 
@@ -47,15 +50,21 @@ func (a *App) pageFetch(ctx context.Context, u string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if a.browser == nil || a.browser.IsDestroyed() {
+	page := a.browserPage()
+	if page == nil {
 		return nil, errors.New("the browser is closed")
 	}
 	fctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	v, err := a.browser.Page().EvalContext(fctx, fmt.Sprintf(pageFetchJS, u))
+	v, err := page.EvalContext(fctx, fmt.Sprintf(pageFetchJS, u))
 	if err != nil {
 		return nil, err
 	}
+	return decodePageFetch(v)
+}
+
+// decodePageFetch reads what pageFetchJS answered.
+func decodePageFetch(v any) ([]byte, error) {
 	raw, _ := v.(string)
 	var r struct {
 		OK     bool   `json:"ok"`
@@ -79,17 +88,17 @@ func (a *App) pageFetch(ctx context.Context, u string) ([]byte, error) {
 // Downit's own requests are turned away (HTTP 403): the CDNs these pages use
 // let their player's requests through, and in the page we are the player.
 func (a *App) downloadThroughPage(it *item, streamURL string, settingsSnapshot config.Settings) {
-	if it == nil {
-		return
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	// Remove the initial failed library entry written by core before fallback,
 	// and attach a fresh cancelable job so the user can pause/stop the fallback.
-	var prevErr string
-	a.update(func() {
-		prevErr = it.errMsg
+	var failed func(store.Download) bool
+	mygo.RunOnMain(func() {
+		if it.status != stFailed || !slices.Contains(a.items, it) {
+			return // taken off the list, or tried again, meanwhile
+		}
+		failed = libraryEntry(it)
 		it.status = stDownloading
 		it.stage = "Downloading through the page"
 		it.errMsg = ""
@@ -100,15 +109,19 @@ func (a *App) downloadThroughPage(it *item, streamURL string, settingsSnapshot c
 			it.job = &job{id: a.jobSeq.Add(1), url: streamURL, cancel: cancel, discard: make(chan struct{})}
 		}
 		a.syncRuntimeState()
+		a.queueChanged()
+		if a.win != nil {
+			a.win.Invalidate()
+		}
 	})
-	if prevErr != "" {
-		_, _ = store.RemoveWhere(func(d store.Download) bool {
-			return d.Status == "failed" && d.URL == streamURL && d.Error == prevErr
-		})
+	if failed == nil {
+		return
 	}
+	_, _ = store.RemoveWhere(failed)
 
 	err := a.pageHLS(ctx, it, streamURL, settingsSnapshot)
 	a.update(func() {
+		defer a.queueChanged()
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
 				it.status, it.stage = stStopped, ""
@@ -172,12 +185,9 @@ func (a *App) pageHLS(ctx context.Context, it *item, streamURL string, s config.
 
 	// Where the file goes.
 	var final, title, site, quality, origURL string
-	doneInfo := make(chan struct{})
-	a.update(func() {
+	mygo.RunOnMain(func() {
 		final, title, site, quality, origURL = it.path, it.title, it.site, it.quality, it.url
-		close(doneInfo)
 	})
-	<-doneInfo
 	if final == "" {
 		final = pageDest(s, title)
 	}

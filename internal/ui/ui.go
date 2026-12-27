@@ -17,7 +17,7 @@ import (
 
 // Event is one thing that happened to a download.
 type Event struct {
-	Kind        string // start, info, progress, process, done, error, stopped
+	Kind        string // start, waiting, looking, info, progress, process, playlist, done, error, stopped
 	Task        int
 	URL         string
 	Title       string
@@ -39,6 +39,8 @@ type Event struct {
 	Skipped     bool
 	Live        bool
 	LiveSeconds float64
+	Playlist    string // the playlist an item belongs to, on its start event
+	Index       int    // and its place in it
 }
 
 // Reporter receives events.
@@ -291,12 +293,16 @@ func (t *TTY) Emit(e Event) {
 	case "start":
 		t.tasks[e.Task] = &taskView{e: e, title: shortURL(e.URL), start: time.Now()}
 		t.redraw()
+	case "waiting", "looking":
+		if tv != nil {
+			tv.e.Kind = e.Kind
+		}
 	case "info":
 		if tv == nil {
 			tv = &taskView{start: time.Now()}
 			t.tasks[e.Task] = tv
 		}
-		tv.title = e.Title
+		tv.title, tv.e.Kind = e.Title, e.Kind
 		tv.e.Quality, tv.e.Site, tv.e.Live = e.Quality, e.Site, e.Live
 		if e.Note != "" {
 			t.above(t.Out, t.c("33", "! ")+e.Title+t.c("2", ": "+e.Note)+"\n")
@@ -412,6 +418,9 @@ func (t *TTY) line(tv *taskView, w int) string {
 	case e.Kind == "progress":
 		s := fmt.Sprintf("%s %s  %s/s", spin, Bytes(e.Downloaded), Bytes(e.Speed))
 		right, plainRight = s, Width(s)
+	case e.Kind == "waiting":
+		s := "Waiting…"
+		right, plainRight = t.c("2", s), Width(s)
 	default:
 		s := spin + " Looking…"
 		right, plainRight = t.c("2", s), Width(s)

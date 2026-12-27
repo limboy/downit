@@ -86,10 +86,10 @@ func TestRowsFollowEvents(t *testing.T) {
 	a.apply(1, dui.Event{Kind: "error", Task: 2, URL: "https://example.com/2", Error: "boom"})
 	a.apply(1, dui.Event{Kind: "done", Task: 1, Path: "/tmp/A Video.mp4", Size: 100e6})
 	tt.Frame()
-	if len(a.items) != 2 || a.items[0].status != stFailed || it.status != stDone {
-		t.Fatalf("items %d, first %v, done %v", len(a.items), a.items[0].status, it.status)
+	if len(a.items) != 2 || a.items[1].status != stFailed || it.status != stDone {
+		t.Fatalf("items %d, second %v, done %v", len(a.items), a.items[1].status, it.status)
 	}
-	if !tt.HasText("boom") || a.activeCount() != 0 {
+	if !tt.HasText("Boom") || a.activeCount() != 0 {
 		t.Errorf("texts %q active %d", tt.Texts(), a.activeCount())
 	}
 
@@ -101,7 +101,7 @@ func TestRowsFollowEvents(t *testing.T) {
 	}
 
 	// Error modal displays full message.
-	a.errModal = a.items[0]
+	a.errModal = a.items[1]
 	a.errOpen = true
 	tt.Frame()
 	if !tt.HasText("Download Failed") || !tt.HasText("Copy Error") {
@@ -144,7 +144,7 @@ func TestInspectModal(t *testing.T) {
 	}
 	a.buildFormatOptions(med)
 	tt := ui.NewTester(a.view, 980, 640)
-	if !tt.HasText("Inspect & Download") || !tt.HasText("Sample Clip") || !tt.HasText("Available: en") {
+	if !tt.HasText("Inspect & Download") || !tt.HasText("Sample Clip") || !tt.HasText("en") {
 		t.Errorf("inspect modal texts %q", tt.Texts())
 	}
 
@@ -339,9 +339,9 @@ func TestFilterDetectedStreams(t *testing.T) {
 
 	// Durations learned by probing count too: without them the ad stays.
 	learned := map[string]float64{
-		"https://akuma-trstin.mushroomtrack.com/hls/H0yX6RBdk/63378.m3u8":  9274,
-		"https://z6v2p9a8.bkcdn.net/library/994432/0b75918501.mp4":          10,
-		"https://z6v2p9a8.bkcdn.net/library/984100/3161635139.mp4":          5,
+		"https://akuma-trstin.mushroomtrack.com/hls/H0yX6RBdk/63378.m3u8": 9274,
+		"https://z6v2p9a8.bkcdn.net/library/994432/0b75918501.mp4":        10,
+		"https://z6v2p9a8.bkcdn.net/library/984100/3161635139.mp4":        5,
 	}
 	probed := filterDetectedStreams([]detectedStream{
 		{URL: "https://akuma-trstin.mushroomtrack.com/hls/H0yX6RBdk/63378.m3u8", Kind: "hls"},
@@ -380,21 +380,10 @@ func TestHelpers(t *testing.T) {
 	mvhd := make([]byte, 108)
 	mvhd[3] = 108
 	copy(mvhd[4:8], "mvhd")
-	mvhd[20], mvhd[21], mvhd[22], mvhd[23] = 0, 0, 0x03, 0xe8 // 1000
+	mvhd[20], mvhd[21], mvhd[22], mvhd[23] = 0, 0, 0x03, 0xe8       // 1000
 	mvhd[24], mvhd[25], mvhd[26], mvhd[27] = 0x00, 0x78, 0x48, 0x78 // 7882872
 	if d := parseMVHDDuration(mvhd); int(d+0.5) != 7883 {
 		t.Errorf("parseMVHDDuration: %v", d)
-	}
-
-	// Search filtering matches title/site/url.
-	a := newTestApp(t)
-	a.items = []*item{
-		{key: 1, title: "Go Concurrency", site: "YouTube", url: "https://youtu.be/1", status: stDone},
-		{key: 2, title: "Rust Async", site: "Vimeo", url: "https://vimeo.com/2", status: stDone},
-	}
-	a.search = "vimeo"
-	if vis := a.visibleItems(); len(vis) != 1 || vis[0].key != 2 {
-		t.Errorf("search filter got %+v", vis)
 	}
 
 	// pageDest numbers collisions cleanly: (2), (3), not (2) (3).

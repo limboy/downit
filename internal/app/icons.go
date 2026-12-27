@@ -26,7 +26,6 @@ var (
 	icClip     = icon(`<rect x="8" y="3" width="8" height="4" rx="1"/><path d="M8 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/>`)
 	icRefresh  = icon(`<path d="M4 12a8 8 0 0 1 13.66-5.66L20 9"/><path d="M20 4v5h-5"/><path d="M20 12a8 8 0 0 1-13.66 5.66L4 15"/><path d="M4 20v-5h5"/>`)
 	icGlobe    = icon(`<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18"/><path d="M12 3a14 14 0 0 0 0 18"/>`)
-	icSearch   = icon(`<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>`)
 	icBack     = icon(`<path d="M15 6l-6 6 6 6"/>`)
 	icForward  = icon(`<path d="M9 6l6 6-6 6"/>`)
 	icOptions  = icon(`<path d="M4 7h10"/><path d="M18 7h2"/><path d="M4 17h4"/><path d="M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>`)

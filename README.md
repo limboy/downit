@@ -121,7 +121,7 @@ folders, media-server layout, skip existing, video/audio, quality, prefer H.264,
 formats, metadata, thumbnails, file dates, sponsors, subtitles, downloads at once,
 connections per download, speed limit, proxy, and a cookie file with your sign-ins.
 
-Settings, the library and subscriptions live in
+Settings, the library, the app's unfinished downloads and subscriptions live in
 `~/Library/Application Support/Downit` (macOS), `%AppData%\Downit` (Windows) or
 `~/.config/Downit` (Linux). Set `DOWNIT_HOME` to use another folder.
 
@@ -149,6 +149,6 @@ it stopped. DRM-protected media can't be downloaded.
 
 ## Desktop App Features
 
-- **Downloads**: Paste links (or drop `.txt` files of links), inspect available formats/subtitles/playlist items (`Inspect` / `⌘I`), filter by status or search (`⌘F`), view full error details, and manage live recordings.
-- **Browser**: Built-in WebKit browser (`⌘2`) that intercepts media streams (`.m3u8`, `.mpd`, `.mp4`, audio) as you play them and syncs sign-in cookies (`browser-cookies.txt`) with your downloads.
+- **Downloads**: Paste links (or drop `.txt` files of links), inspect available formats/subtitles/playlist items (`Inspect` / `⌘I`), filter by status, view full error details, and manage live recordings. Paused and unfinished downloads stay in the list, paused, when you quit, and resume where they stopped. Playlists download top to bottom.
+- **Browser**: Built-in WebKit browser (`⌘2`) that intercepts media streams (`.m3u8`, `.mpd`, `.mp4`, audio) as you play them and syncs sign-in cookies (`browser-cookies.txt`) with your downloads. `⌘L`, `⌘R`, `⌘[` and `⌘]` work as in other browsers.
 - **Subscriptions & Settings**: Follow channels/playlists with hourly background checks, and share all settings (`browser-cookies`, `keep-awake`, FFmpeg, formats, proxy, templates) with the CLI.

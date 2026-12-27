@@ -74,14 +74,12 @@ func (a *App) openInspect(rawURL string) {
 		subFiles: a.subFiles,
 		sponsors: a.settings.Sponsors,
 	}
-	if a.inspect.subs == "" {
-		a.inspect.subs = a.settings.Subs
-	}
 	if a.inspect.sponsors == "" {
 		a.inspect.sponsors = "keep"
 	}
 
 	s := *a.settings
+	client := a.client
 	go func() {
 		_, _, _ = syncBrowserCookies()
 		r, err := core.New(&s, core.Options{Source: "app"}, &dui.Collector{})
@@ -94,7 +92,7 @@ func (a *App) openInspect(rawURL string) {
 		}
 		var thumb *ui.Bitmap
 		if err == nil && m != nil && m.Thumbnail != "" {
-			if data, gerr := a.client.get(m.Thumbnail); gerr == nil {
+			if data, gerr := client.get(m.Thumbnail); gerr == nil {
 				thumb, _ = ui.DecodeBitmap(data)
 			}
 		}
@@ -345,8 +343,9 @@ func extraDescription(title, desc string) string {
 
 func (a *App) inspectModal(c *ui.Context) {
 	t := c.Theme()
+	w, _ := c.Size()
 	m := ui.Modal(c, &a.inspect.open, func() {
-		ui.Column(c).Width(560).Gap(12).Children(func() {
+		ui.Column(c).Width(min(560, w-80)).Gap(12).Children(func() {
 			ui.Row(c).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, "Inspect & Download").FontSize(16).Bold().Grow(1)
 				if a.iconButton(c, "insp-x", icClose, "Close") {
@@ -358,7 +357,7 @@ func (a *App) inspectModal(c *ui.Context) {
 			case a.inspect.loading:
 				ui.Row(c).Gap(10).Padding(24, 8).Center().Children(func() {
 					ui.Spinner(c)
-					ui.Text(c, "Inspecting "+shortLink(a.inspect.url)+"…").SingleLine().TextColor(t.TextMuted)
+					ui.Text(c, "Looking at "+shortLink(a.inspect.url)+"…").SingleLine().TextColor(t.TextMuted)
 				})
 				ui.Row(c).Justify(ui.End).Children(func() {
 					if ui.Button(c.Key("insp-cancel"), "Cancel").Clicked() {
@@ -368,7 +367,7 @@ func (a *App) inspectModal(c *ui.Context) {
 
 			case a.inspect.errMsg != "":
 				ui.Column(c).Gap(8).Padding(8, 0).Children(func() {
-					ui.Text(c, a.inspect.errMsg).TextColor(t.Danger)
+					ui.Text(c, friendlyError(a.inspect.errMsg)).TextColor(t.Danger)
 					ui.Text(c, a.inspect.url).FontSize(11).TextColor(t.TextMuted).SingleLine()
 				})
 				ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
@@ -443,28 +442,37 @@ func (a *App) inspectPlaylistBody(c *ui.Context, med *media.Media) {
 		}
 	}
 
+	q := strings.ToLower(strings.TrimSpace(a.inspect.filter))
+	shown := func(i int) bool {
+		return q == "" || strings.Contains(strings.ToLower(playlistLabel(i, med.Entries[i])), q)
+	}
+	// All and None go by the filter, so what's hidden keeps its mark.
+	checkShown := func(on bool) {
+		for i := range a.inspect.checked {
+			if shown(i) {
+				a.inspect.checked[i] = on
+			}
+		}
+	}
 	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 		ui.SearchField(c.Key("pl-filter"), &a.inspect.filter).Placeholder("Filter items…").Grow(1)
 		if ui.Button(c.Key("pl-all"), "All").Clicked() {
-			for i := range a.inspect.checked {
-				a.inspect.checked[i] = true
-			}
+			checkShown(true)
 		}
 		if ui.Button(c.Key("pl-none"), "None").Clicked() {
-			for i := range a.inspect.checked {
-				a.inspect.checked[i] = false
-			}
+			checkShown(false)
 		}
 	})
 
-	q := strings.ToLower(strings.TrimSpace(a.inspect.filter))
-	ui.Scroll(c.Key("pl-scroll")).Height(240).Border(1, t.Border).Radius(8).Children(func() {
+	// The list takes what the window has room for.
+	_, h := c.Size()
+	ui.Scroll(c.Key("pl-scroll")).Height(min(max(h-300, 110), 380)).Border(1, t.Border).Radius(8).Children(func() {
 		ui.Column(c).Padding(6).Gap(2).Children(func() {
 			for i, e := range med.Entries {
-				label := fmt.Sprintf("%d. %s", i+1, firstNonEmpty(e.Title, e.URL))
-				if q != "" && !strings.Contains(strings.ToLower(label), q) {
+				if !shown(i) {
 					continue
 				}
+				label := playlistLabel(i, e)
 				if e.Duration > 0 {
 					label += " (" + dui.Clock(e.Duration) + ")"
 				}
@@ -520,10 +528,21 @@ func (a *App) inspectPlaylistBody(c *ui.Context, med *media.Media) {
 			u := a.inspect.url
 			a.closeInspect()
 			a.link = ""
-			a.startWithOptions(u, opts, nil)
-			a.page = "downloads"
+			a.downloadInspected(u, opts)
 		}
 	})
+}
+
+// downloadInspected starts what was chosen in the Inspect window and shows it.
+func (a *App) downloadInspected(u string, opts core.Options) {
+	if _, started := a.startOnce(u, opts, nil); !started {
+		a.toasts = append(a.toasts, startedText(0, 1))
+	}
+	a.page = "downloads"
+}
+
+func playlistLabel(i int, e media.Entry) string {
+	return fmt.Sprintf("%d. %s", i+1, firstNonEmpty(e.Title, e.URL))
 }
 
 // inspectQualityMenu chooses a quality, sound alone or an exact format.
@@ -553,7 +572,6 @@ func (a *App) inspectQualityMenu(c *ui.Context) {
 }
 
 func (a *App) inspectSingleBody(c *ui.Context, med *media.Media) {
-	t := c.Theme()
 	section, fromErr, toErr := "", "", ""
 	if !med.IsLive && !a.inspect.subsOnly {
 		section, fromErr, toErr = a.inspect.trim(med.Duration)
@@ -562,97 +580,10 @@ func (a *App) inspectSingleBody(c *ui.Context, med *media.Media) {
 	half := func(label string, control func()) ui.Element {
 		return ui.Field(c, label, control).Grow(1).Basis(0).MinWidth(0)
 	}
-	ui.Column(c).Gap(12).Children(func() {
-		if !a.inspect.subsOnly {
-			ui.Row(c).Gap(12).AlignItems(ui.Start).Children(func() {
-				half("Quality", func() { a.inspectQualityMenu(c) })
-				half("Save as", func() {
-					choiceSelect(c.Key("insp-to"), &a.inspect.to, a.saveAsChoices(med))
-				})
-			})
-			if !med.IsLive {
-				end := "End"
-				if med.Duration > 0 {
-					end = dui.Clock(med.Duration)
-				}
-				ui.Row(c).Gap(12).AlignItems(ui.Start).Children(func() {
-					half("Trim start", func() {
-						ui.TextInput(c.Key("insp-from"), &a.inspect.trimFrom).Placeholder("0:00")
-					}).Error(fromErr)
-					half("Trim end", func() {
-						ui.TextInput(c.Key("insp-until"), &a.inspect.trimTo).Placeholder(end)
-					}).Error(toErr)
-				})
-			}
-		}
-		if len(med.Subtitles) > 0 || a.inspect.subsOnly {
-			ui.Field(c, "Subtitles (."+a.subFormat()+")", func() {
-				ui.Column(c).Gap(6).Children(func() {
-					ui.TextInput(c.Key("insp-subs"), &a.inspect.subs).Placeholder("e.g. en,de, all, or auto")
-					tracks := uniqueSubTracks(med.Subtitles)
-					if len(tracks) > 0 {
-						var langs []string
-						for _, tr := range tracks {
-							l := tr.Lang
-							if tr.Auto {
-								l += " (auto)"
-							}
-							langs = append(langs, l)
-							if len(langs) >= 10 {
-								break
-							}
-						}
-						ui.Text(c, "Available: "+strings.Join(langs, ", ")).FontSize(11).TextColor(t.TextMuted).SingleLine()
-						ui.Row(c).Gap(4).Wrap().Children(func() {
-							max := len(tracks)
-							if max > 8 {
-								max = 8
-							}
-							for i := 0; i < max; i++ {
-								tr := tracks[i]
-								lbl := tr.Lang
-								if tr.Auto {
-									lbl += " (auto)"
-								}
-								if hasSubLang(a.inspect.subs, tr.Lang) {
-									if ui.PrimaryButton(c.Key(fmt.Sprintf("insp-sub-%d", i)), lbl).Clicked() {
-										a.inspect.subs = toggleSubLang(a.inspect.subs, tr.Lang)
-									}
-								} else {
-									if ui.Button(c.Key(fmt.Sprintf("insp-sub-%d", i)), lbl).Clicked() {
-										a.inspect.subs = toggleSubLang(a.inspect.subs, tr.Lang)
-									}
-								}
-							}
-							if hasSubLang(a.inspect.subs, "all") {
-								if ui.PrimaryButton(c.Key("insp-sub-all"), "all").Clicked() {
-									a.inspect.subs = toggleSubLang(a.inspect.subs, "all")
-								}
-							} else {
-								if ui.Button(c.Key("insp-sub-all"), "all").Clicked() {
-									a.inspect.subs = toggleSubLang(a.inspect.subs, "all")
-								}
-							}
-						})
-					} else if a.inspect.subsOnly {
-						ui.Text(c, "This link reported no subtitle tracks.").FontSize(11).TextColor(t.TextMuted)
-					}
-					ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
-						ui.Checkbox(c.Key("insp-subsonly"), &a.inspect.subsOnly, "Subtitles only (no video)")
-						if !a.inspect.subsOnly && a.inspect.audioIdx == 0 && a.settings.EmbedSubs {
-							ui.Checkbox(c.Key("insp-subfiles"), &a.inspect.subFiles, "Save beside video")
-						}
-					})
-				})
-			})
-		}
-		if !a.inspect.subsOnly && med.Site == "YouTube" && !med.IsLive {
-			ui.Field(c, "Sponsors", func() {
-				choiceSelect(c.Key("insp-sp"), &a.inspect.sponsors, []inspectChoice{
-					{"keep", "Keep"}, {"mark", "Mark as chapters"}, {"remove", "Cut out"},
-				})
-			})
-		}
+	// The choices scroll in a small window; the buttons below stay in reach.
+	_, h := c.Size()
+	ui.Scroll(c.Key("insp-scroll")).MaxHeight(max(h-265, 120)).Children(func() {
+		ui.Column(c).Gap(12).Children(func() { a.inspectChoices(c, med, half, fromErr, toErr) })
 	})
 
 	ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
@@ -674,11 +605,14 @@ func (a *App) inspectSingleBody(c *ui.Context, med *media.Media) {
 					}
 				}
 				if picked != nil && picked.HasVideo() && !picked.HasAudio() {
-					for _, f := range med.Formats {
-						if !f.HasVideo() && f.HasAudio() {
-							fid += "+" + f.ID
-							break
+					best := -1
+					for i, f := range med.Formats {
+						if !f.HasVideo() && f.HasAudio() && (best < 0 || max(f.ABR, f.TBR) > max(med.Formats[best].ABR, med.Formats[best].TBR)) {
+							best = i
 						}
+					}
+					if best >= 0 {
+						fid += "+" + med.Formats[best].ID
 					}
 				}
 			}
@@ -696,20 +630,108 @@ func (a *App) inspectSingleBody(c *ui.Context, med *media.Media) {
 			if a.inspect.to != "" && a.inspect.to != "auto" {
 				opts.To = a.inspect.to
 			}
-			switch a.inspect.sponsors {
-			case "remove":
-				opts.SponsorsRemove = "default"
-			case "mark":
-				opts.SponsorsMark = "default"
+			if a.inspect.sponsors != a.settings.Sponsors {
+				switch a.inspect.sponsors {
+				case "remove":
+					opts.SponsorsRemove = "default"
+				case "mark":
+					opts.SponsorsMark = "default"
+				default:
+					opts.SponsorsKeep = true
+				}
 			}
 			u := a.inspect.url
 			a.closeInspect()
 			a.link = ""
 			a.schedulePeek("")
-			a.startWithOptions(u, opts, nil)
-			a.page = "downloads"
+			a.downloadInspected(u, opts)
 		}
 	})
+}
+
+// inspectChoices are the fields of a single link: quality, file type, part
+// to keep, subtitles and sponsors.
+func (a *App) inspectChoices(c *ui.Context, med *media.Media, half func(string, func()) ui.Element, fromErr, toErr string) {
+	t := c.Theme()
+	if !a.inspect.subsOnly {
+		ui.Row(c).Gap(12).AlignItems(ui.Start).Children(func() {
+			half("Quality", func() { a.inspectQualityMenu(c) })
+			half("Save as", func() {
+				choiceSelect(c.Key("insp-to"), &a.inspect.to, a.saveAsChoices(med))
+			})
+		})
+		if !med.IsLive {
+			end := "End"
+			if med.Duration > 0 {
+				end = dui.Clock(med.Duration)
+			}
+			ui.Row(c).Gap(12).AlignItems(ui.Start).Children(func() {
+				half("Trim start", func() {
+					ui.TextInput(c.Key("insp-from"), &a.inspect.trimFrom).Placeholder("0:00")
+				}).Error(fromErr)
+				half("Trim end", func() {
+					ui.TextInput(c.Key("insp-until"), &a.inspect.trimTo).Placeholder(end)
+				}).Error(toErr)
+			})
+		}
+	}
+	if len(med.Subtitles) > 0 || a.inspect.subsOnly {
+		ui.Field(c, "Subtitles (."+a.subFormat()+")", func() {
+			ui.Column(c).Gap(6).Children(func() {
+				ui.TextInput(c.Key("insp-subs"), &a.inspect.subs).Placeholder("e.g. en,de, all, or auto")
+				tracks := uniqueSubTracks(med.Subtitles)
+				if len(tracks) > 0 {
+					if len(tracks) > 8 { // those without a button
+						var langs []string
+						for _, tr := range tracks[8:] {
+							langs = append(langs, tr.Lang)
+						}
+						ui.Text(c, "Also available: "+strings.Join(langs, ", ")).FontSize(11).TextColor(t.TextMuted).MaxLines(2)
+					}
+					ui.Row(c).Gap(4).Wrap().Children(func() {
+						for i := range min(len(tracks), 8) {
+							tr := tracks[i]
+							lbl := tr.Lang
+							if tr.Auto {
+								lbl += " (auto)"
+							}
+							if hasSubLang(a.inspect.subs, tr.Lang) {
+								if ui.PrimaryButton(c.Key(fmt.Sprintf("insp-sub-%d", i)), lbl).Clicked() {
+									a.inspect.subs = toggleSubLang(a.inspect.subs, tr.Lang)
+								}
+							} else {
+								if ui.Button(c.Key(fmt.Sprintf("insp-sub-%d", i)), lbl).Clicked() {
+									a.inspect.subs = toggleSubLang(a.inspect.subs, tr.Lang)
+								}
+							}
+						}
+						if hasSubLang(a.inspect.subs, "all") {
+							if ui.PrimaryButton(c.Key("insp-sub-all"), "all").Clicked() {
+								a.inspect.subs = toggleSubLang(a.inspect.subs, "all")
+							}
+						} else {
+							if ui.Button(c.Key("insp-sub-all"), "all").Clicked() {
+								a.inspect.subs = toggleSubLang(a.inspect.subs, "all")
+							}
+						}
+					})
+				} else if a.inspect.subsOnly {
+					ui.Text(c, "This link reported no subtitle tracks.").FontSize(11).TextColor(t.TextMuted)
+				}
+				ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
+					ui.Checkbox(c.Key("insp-subsonly"), &a.inspect.subsOnly, "Subtitles only (no video)")
+					if !a.inspect.subsOnly && a.inspect.audioIdx == 0 && a.settings.EmbedSubs {
+						ui.Checkbox(c.Key("insp-subfiles"), &a.inspect.subFiles, "Save beside video")
+					}
+				})
+			})
+		})
+	}
+	if !a.inspect.subsOnly && med.Site == "YouTube" && !med.IsLive {
+		ui.Field(c, "Sponsors", func() {
+			choiceSelect(c.Key("insp-sp"), &a.inspect.sponsors, sponsorChoices)
+		})
+	}
 }
 
 func uniqueSubTracks(subs []media.Subtitle) []media.Subtitle {

@@ -105,7 +105,7 @@ type vimeoVideo struct {
 	PlayerEmbedURL string `json:"player_embed_url"`
 	Link           string `json:"link"`
 	URI            string `json:"uri"`
-	User        struct {
+	User           struct {
 		Name string `json:"name"`
 	} `json:"user"`
 	Pictures struct {
@@ -148,9 +148,9 @@ func extractVimeo(ctx context.Context, x *Context, u *url.URL) (*media.Media, er
 			Owner    struct {
 				Name string `json:"name"`
 			} `json:"owner"`
-			Thumbs        map[string]string `json:"thumbs"`
-			ThumbnailURL  string            `json:"thumbnail_url"`
-			LiveEvent     *struct {
+			Thumbs       map[string]string `json:"thumbs"`
+			ThumbnailURL string            `json:"thumbnail_url"`
+			LiveEvent    *struct {
 				Status string `json:"status"`
 			} `json:"live_event"`
 		} `json:"video"`

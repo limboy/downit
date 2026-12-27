@@ -31,16 +31,16 @@ type periodXML struct {
 }
 
 type adaptationSetXML struct {
-	MimeType           string                `xml:"mimeType,attr"`
-	ContentType        string                `xml:"contentType,attr"`
-	Lang               string                `xml:"lang,attr"`
-	Codecs             string                `xml:"codecs,attr"`
-	FrameRate          string                `xml:"frameRate,attr"`
-	BaseURLs           []string              `xml:"BaseURL"`
-	ContentProtections []contentProtection   `xml:"ContentProtection"`
-	SegmentTemplate    *segmentTemplateXML   `xml:"SegmentTemplate"`
-	SegmentList        *segmentListXML       `xml:"SegmentList"`
-	Representations    []representationXML   `xml:"Representation"`
+	MimeType           string              `xml:"mimeType,attr"`
+	ContentType        string              `xml:"contentType,attr"`
+	Lang               string              `xml:"lang,attr"`
+	Codecs             string              `xml:"codecs,attr"`
+	FrameRate          string              `xml:"frameRate,attr"`
+	BaseURLs           []string            `xml:"BaseURL"`
+	ContentProtections []contentProtection `xml:"ContentProtection"`
+	SegmentTemplate    *segmentTemplateXML `xml:"SegmentTemplate"`
+	SegmentList        *segmentListXML     `xml:"SegmentList"`
+	Representations    []representationXML `xml:"Representation"`
 }
 
 type representationXML struct {

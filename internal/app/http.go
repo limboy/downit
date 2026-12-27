@@ -13,20 +13,21 @@ import (
 // httpClient fetches small things for the window, such as thumbnails and stream probes,
 // reusing pooled connections across requests.
 type httpClient struct {
-	c *http.Client
+	c     *http.Client
+	proxy string
 
 	mu       sync.Mutex
 	probeKey string
 	probe    *http.Client
 }
 
-func newHTTPClient() *httpClient {
-	c, err := netx.NewClient(netx.Options{})
+func newHTTPClient(proxy string) *httpClient {
+	c, err := netx.NewClient(netx.Options{Proxy: proxy})
 	if err != nil {
-		c = http.DefaultClient
+		c = &http.Client{}
 	}
 	c.Timeout = 20 * time.Second
-	return &httpClient{c: c}
+	return &httpClient{c: c, proxy: proxy}
 }
 
 func (h *httpClient) get(u string) ([]byte, error) {

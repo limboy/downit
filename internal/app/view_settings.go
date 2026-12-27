@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"downit/internal/config"
@@ -27,8 +28,9 @@ func pageTitle(c *ui.Context, title, subtitle string) {
 func (a *App) settingsView(c *ui.Context) {
 	t := c.Theme()
 	s := a.settings
+	before := *s
 	changed := false
-	pageTitle(c, "Settings", "Shared with the downit command; kept in "+config.Dir())
+	pageTitle(c, "Settings", "Shared with the downit command, and kept in "+tildePath(config.Dir()))
 
 	ui.Scroll(c.Key("settings")).Grow(1).Children(func() {
 		ui.Column(c).Padding(20, 24).Gap(22).MaxWidth(680).Children(func() {
@@ -70,10 +72,10 @@ func (a *App) settingsView(c *ui.Context) {
 				}
 			}
 
-			sel := func(key, title, desc string, v *string, opts []string, w float32) func() {
+			sel := func(key, title, desc string, v *string, opts []inspectChoice) func() {
 				return func() {
 					row(title, desc, func() {
-						changed = ui.Select(c.Key(key), v, opts).Label(title).Width(w).Changed() || changed
+						changed = choiceSelect(c.Key(key), v, opts).Label(title).Width(170).Changed() || changed
 					})
 				}
 			}
@@ -88,13 +90,13 @@ func (a *App) settingsView(c *ui.Context) {
 
 			section("Saving", "",
 				func() {
-					row("Save to", s.Folder, func() {
+					row("Save to", tildePath(s.Folder), func() {
 						if ui.Button(c.Key("folder"), "Choose…").Clicked() {
 							a.chooseFolder()
 						}
 					})
 				},
-				inp("name", "File name", "{title} {site} {author} {quality} {date} {id} {playlist} {index} — / makes folders", "{title}", &s.Name, 210),
+				inp("name", "File name", "Uses {title} {site} {author} {quality} {date} {id} {playlist} {index}. A / makes a folder.", "{title}", &s.Name, 210),
 				sw("sf", "A folder for each site", "Organize downloads into subfolders named after the site.", &s.SiteFolders),
 				sw("pf", "A folder for each playlist", "Put playlist and channel items inside their own subfolder.", &s.PlaylistFolders),
 				sw("ms", "Folders for Plex, Jellyfin, Emby and Kodi", "Lay out folders and .nfo files for media servers.", &s.MediaServer),
@@ -107,17 +109,17 @@ func (a *App) settingsView(c *ui.Context) {
 			)
 
 			section("Formats & Metadata", "",
-				sel("as", "Download as", "", &s.DownloadAs, []string{"video", "audio"}, 120),
-				sel("q", "Quality", "Highest resolution picked when Video is selected.", &s.Quality, qualities, 120),
-				sel("vf", "Video format", "", &s.VideoFormat, []string{"mp4", "mkv", "mov", "webm"}, 120),
-				sel("af", "Audio format", "", &s.AudioFormat, []string{"m4a", "mp3", "opus", "flac", "wav"}, 120),
+				sel("as", "Download as", "", &s.DownloadAs, []inspectChoice{{"video", "Video"}, {"audio", "Audio only"}}),
+				sel("q", "Quality", "The highest resolution a video download picks.", &s.Quality, qualityChoices()),
+				sel("vf", "Video format", "", &s.VideoFormat, upperChoices("mp4", "mkv", "mov", "webm")),
+				sel("af", "Audio format", "", &s.AudioFormat, upperChoices("m4a", "mp3", "opus", "flac", "wav")),
 				sw("h264", "Prefer H.264 and AAC", "Prefer codecs that play everywhere without re-encoding.", &s.PreferH264),
 				sw("meta", "Write title, artist and artwork into files", "Embed tags and cover art into finished files.", &s.Metadata),
 				sw("thumb", "Save the thumbnail beside the file", "", &s.Thumbnail),
 				sw("date", "Date files when they were published", "Set each file's modified time to its publish date.", &s.DateFiles),
-				sel("sp", "Sponsors in YouTube videos", "SponsorBlock segments can be kept, marked as chapters, or cut out.", &s.Sponsors, []string{"keep", "mark", "remove"}, 120),
-				inp("subs", "Subtitles", "Languages to download, e.g. en,de or all.", "none", &s.Subs, 180),
-				sel("subfmt", "Subtitle format", "Format for saved subtitle files.", &s.SubFormat, []string{"srt", "vtt"}, 120),
+				sel("sp", "Sponsors in YouTube videos", "Found with SponsorBlock.", &s.Sponsors, sponsorChoices),
+				inp("subs", "Subtitles", "Languages to download, like en,de or all.", "none", &s.Subs, 210),
+				sel("subfmt", "Subtitle format", "Format for saved subtitle files.", &s.SubFormat, upperChoices("srt", "vtt")),
 				sw("esubs", "Put subtitles inside videos", "Embed subtitle tracks into the video instead of saving separate files.", &s.EmbedSubs),
 			)
 
@@ -126,7 +128,7 @@ func (a *App) settingsView(c *ui.Context) {
 				func() {
 					v := strconv.Itoa(s.Downloads)
 					row("Downloads at once", "", func() {
-						if ui.Select(c.Key("dl"), &v, []string{"1", "2", "3", "4", "6", "8"}).Label("Downloads at once").Width(96).Changed() {
+						if ui.Select(c.Key("dl"), &v, []string{"1", "2", "3", "4", "6", "8"}).Label("Downloads at once").Width(170).Changed() {
 							s.Downloads, _ = strconv.Atoi(v)
 							changed = true
 						}
@@ -135,43 +137,45 @@ func (a *App) settingsView(c *ui.Context) {
 				func() {
 					v := strconv.Itoa(s.Connections)
 					row("Connections per download", "", func() {
-						if ui.Select(c.Key("conn"), &v, []string{"1", "2", "4", "8", "16"}).Label("Connections per download").Width(96).Changed() {
+						if ui.Select(c.Key("conn"), &v, []string{"1", "2", "4", "8", "16"}).Label("Connections per download").Width(170).Changed() {
 							s.Connections, _ = strconv.Atoi(v)
 							changed = true
 						}
 					})
 				},
 				func() {
-					desc := "Bandwidth cap across downloads, e.g. 2M or 500K."
+					desc := "For all downloads together, like 2M or 500K a second."
 					if a.rateErr != "" {
 						desc = a.rateErr
 					}
 					row("Speed limit", desc, func() {
-						if ui.TextInput(c.Key("rate"), &s.Rate).Placeholder("none").Label("Speed limit").Width(160).Changed() {
-							if _, err := netx.ParseRate(s.Rate); err != nil {
-								a.rateErr = err.Error()
+						// The settings only ever hold a limit that works.
+						draft := fieldText(a.rateDraft, s.Rate)
+						if ui.TextInput(c.Key("rate"), &draft).Placeholder("none").Label("Speed limit").Width(210).Changed() {
+							a.rateDraft, a.rateErr = &draft, ""
+							if _, err := netx.ParseRate(draft); err != nil {
+								a.rateErr = friendlyError(err.Error())
 							} else {
-								a.rateErr = ""
+								a.rateDraft, s.Rate = nil, draft
 								changed = true
 							}
 						}
 					})
 				},
 				func() {
-					desc := "Leave empty for the system proxy, e.g. socks5://127.0.0.1:1080."
+					desc := "Like socks5://127.0.0.1:1080. Empty uses the system's."
 					if a.proxyErr != "" {
 						desc = a.proxyErr
 					}
 					row("Proxy", desc, func() {
-						if ui.TextInput(c.Key("proxy"), &s.Proxy).Placeholder("system proxy").Label("Proxy").Width(210).Changed() {
-							p := strings.TrimSpace(s.Proxy)
-							if p == "" {
-								a.proxyErr = ""
-								changed = true
-							} else if pu, err := url.Parse(p); err != nil || pu.Host == "" {
-								a.proxyErr = "Use a URL like socks5://127.0.0.1:1080"
+						draft := fieldText(a.proxyDraft, s.Proxy)
+						if ui.TextInput(c.Key("proxy"), &draft).Placeholder("system proxy").Label("Proxy").Width(210).Changed() {
+							a.proxyDraft, a.proxyErr = &draft, ""
+							p := strings.TrimSpace(draft)
+							if pu, err := url.Parse(p); p != "" && (err != nil || pu.Host == "") {
+								a.proxyErr = "Use a link like socks5://127.0.0.1:1080"
 							} else {
-								a.proxyErr = ""
+								a.proxyDraft, s.Proxy = nil, p
 								changed = true
 							}
 						}
@@ -223,7 +227,7 @@ func (a *App) settingsView(c *ui.Context) {
 						if a.ffPath == ff.Installed() {
 							whose = "Downit's own"
 						}
-						desc := fmt.Sprintf("FFmpeg %s (%s) · %s", a.ffVersion, whose, a.ffPath)
+						desc := fmt.Sprintf("Version %s (%s) · %s", a.ffVersion, whose, tildePath(a.ffPath))
 						if a.ffErr != "" {
 							desc = a.ffErr
 						}
@@ -240,15 +244,43 @@ func (a *App) settingsView(c *ui.Context) {
 	})
 
 	if changed {
+		a.settingsChanged(before)
 		a.saveSettings()
 	}
+}
+
+// fieldText is what a field shows: what's being typed while it
+// isn't valid, else the setting.
+func fieldText(draft *string, setting string) string {
+	if draft != nil {
+		return *draft
+	}
+	return setting
+}
+
+var sponsorChoices = []inspectChoice{{"keep", "Keep"}, {"mark", "Mark as chapters"}, {"remove", "Cut out"}}
+
+func qualityChoices() []inspectChoice {
+	var out []inspectChoice
+	for _, q := range qualities {
+		out = append(out, inspectChoice{q, qualityLabel(q)})
+	}
+	return out
+}
+
+func upperChoices(values ...string) []inspectChoice {
+	var out []inspectChoice
+	for _, v := range values {
+		out = append(out, inspectChoice{v, strings.ToUpper(v)})
+	}
+	return out
 }
 
 // ---- subscriptions -----------------------------------------------------------------------
 
 func (a *App) subsView(c *ui.Context) {
 	t := c.Theme()
-	sub := "New videos of the channels and playlists you follow download by themselves, every hour while Downit is open."
+	sub := "New items from the channels and playlists you follow download by themselves, every hour while Downit is open."
 	if !a.lastCheck.IsZero() {
 		sub += " Last checked " + a.lastCheck.Format("15:04") + "."
 	}
@@ -256,7 +288,7 @@ func (a *App) subsView(c *ui.Context) {
 	ui.Row(c).Gap(8).Padding(12, 20).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
 		in := ui.TextInput(c.Key("sublink"), &a.subLink).Placeholder("A channel or playlist link").Label("Subscribe to").Grow(1).Disabled(a.subBusy)
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "Audio").FontSize(12).TextColor(t.TextMuted)
+			ui.Text(c, "Audio only").FontSize(12).TextColor(t.TextMuted)
 			ui.Switch(c.Key("subaudio"), &a.subAudio).Label("Download as audio")
 		})
 		if ui.PrimaryButton(c.Key("subgo"), "Subscribe").Disabled(a.subBusy || len(links(a.subLink)) == 0).Clicked() || (in.Submitted() && len(links(a.subLink)) > 0) {
@@ -271,13 +303,26 @@ func (a *App) subsView(c *ui.Context) {
 			ui.Column(c).Center().Gap(8).Padding(48).Children(func() {
 				ui.Icon(c, icSubs).FontSize(36).TextColor(t.TextMuted)
 				ui.Text(c, "No subscriptions yet").FontSize(16).Bold()
-				ui.Text(c, "What a channel has when you subscribe counts as seen; only what comes after downloads.").TextColor(t.TextMuted).TextAlign(ui.Center).MaxWidth(420)
+				ui.Text(c, "Paste a channel or playlist link above. Only what is posted after you subscribe downloads.").TextColor(t.TextMuted).TextAlign(ui.Center).MaxWidth(420)
 			})
 			return
 		}
-		for i, s := range a.subs {
-			i, s := i, s
-			ui.Row(c.Key(s.URL)).Gap(12).Padding(10, 20).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
+		for _, s := range a.subs {
+			row := ui.Row(c.Key(s.URL)).Gap(12).Padding(10, 20).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border)
+			row.ContextMenu(func(m *ui.Menu) {
+				if m.Item("Open in Browser Tab").Chosen() {
+					a.browse(s.URL)
+				}
+				if m.Item("Copy Link").Chosen() {
+					mygo.Clipboard.WriteText(s.URL)
+					c.Toast("Copied link")
+				}
+				m.Separator()
+				if m.Item("Unsubscribe…").Chosen() {
+					a.unsubAsk, a.unsubDlg = s, true
+				}
+			})
+			row.Children(func() {
 				ic := icFilm
 				if s.Audio {
 					ic = icMusic
@@ -292,23 +337,30 @@ func (a *App) subsView(c *ui.Context) {
 					ui.Text(c, fmt.Sprintf("%s · %d seen · %s", firstNonEmpty(s.Site, shortLink(s.URL)), len(s.Seen), checked)).SingleLine().FontSize(12).TextColor(t.TextMuted)
 				})
 				if a.iconButton(c, "unsub", icClose, "Unsubscribe (files stay)") {
-					a.unsubscribe(i)
+					a.unsubAsk, a.unsubDlg = s, true
 				}
 			})
 		}
 	})
 	if len(a.subs) > 0 {
 		ui.Row(c).Gap(8).Padding(8, 20).AlignItems(ui.Center).BorderWidth(1, 0, 0, 0).BorderColor(t.Border).Children(func() {
-			ui.Text(c, fmt.Sprintf("%d subscriptions", len(a.subs))).FontSize(12).TextColor(t.TextMuted).Grow(1)
+			ui.Text(c, count(len(a.subs), "subscription")).FontSize(12).TextColor(t.TextMuted).Grow(1)
+			checkLabel := "Check Now"
 			if a.checking {
 				ui.Spinner(c)
+				checkLabel = "Checking…"
 			}
-			if ui.Button(c.Key("check"), "Check Now").Disabled(a.checking).Clicked() {
-				a.ensureSem()
-				a.checkSubs()
-				a.page = "downloads"
+			if ui.Button(c.Key("check"), checkLabel).Disabled(a.checking).Clicked() {
+				a.checkSubs(true)
 			}
 		})
+	}
+}
+
+func (a *App) unsubscribeDialog(c *ui.Context) {
+	name := firstNonEmpty(a.unsubAsk.Title, shortLink(a.unsubAsk.URL))
+	if ui.AlertDialog(c, &a.unsubDlg, "Unsubscribe from “"+name+"”?", "New items stop downloading. Files you have stay.", "Cancel", "Unsubscribe") == 1 {
+		a.unsubscribe(a.unsubAsk)
 	}
 }
 

@@ -281,8 +281,11 @@ func (a *App) initBrowser() {
 			a.win.Invalidate()
 		}
 	})
-	p.OnDidFailLoad(func(*mygo.LoadError) {
+	p.OnDidFailLoad(func(e *mygo.LoadError) {
 		a.browserLoading = false
+		if e != nil && e.Description != "" {
+			a.toasts = append(a.toasts, "Couldn't open "+shortLink(firstNonEmpty(e.URL, a.browserURL))+": "+e.Description)
+		}
 		if a.win != nil {
 			a.win.Invalidate()
 		}
@@ -409,17 +412,17 @@ func (a *App) probeMissingStreams(streams []detectedStream) {
 			continue
 		}
 		a.streamMeta[st.URL] = &streamInfo{probing: true}
-		go a.probeStreamDuration(st, pageURL, ua, proxy, cookieFile)
+		go a.probeStreamDuration(a.client, st, pageURL, ua, proxy, cookieFile)
 	}
 }
 
-func (a *App) probeStreamDuration(st detectedStream, pageURL, ua, proxy, cookieFile string) {
+func (a *App) probeStreamDuration(shared *httpClient, st detectedStream, pageURL, ua, proxy, cookieFile string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 
 	var client *http.Client
-	if a.client != nil {
-		client = a.client.forProbe(proxy, cookieFile)
+	if shared != nil {
+		client = shared.forProbe(proxy, cookieFile)
 	}
 	if client == nil {
 		client = &http.Client{Timeout: 6 * time.Second}
@@ -588,6 +591,12 @@ func (a *App) pollBrowserLoop() {
 	}
 }
 
+// browse shows a link in the Browser tab.
+func (a *App) browse(u string) {
+	a.page = "browser"
+	a.navigateBrowser(u)
+}
+
 func (a *App) navigateBrowser(raw string) {
 	u := normalizeBrowserURL(raw)
 	if u == "" {
@@ -628,10 +637,11 @@ func (a *App) downloadFromBrowser(targetURL, title string, isStream bool) {
 	if a.browser != nil {
 		ua = a.browser.Page().UserAgent()
 	}
+	page := a.browserPage()
 	go func() {
 		_, _, _ = syncBrowserCookies()
 		// The page's own idea of its title and cover beats a file name.
-		info := a.readPageInfo()
+		info := readPageInfo(page)
 		if title == "" {
 			title = info.Title
 		}
@@ -652,38 +662,31 @@ func (a *App) downloadFromBrowser(targetURL, title string, isStream bool) {
 			headers["User-Agent"] = ua
 		}
 		a.update(func() {
-			opts := core.Options{
-				Audio:     a.audioIdx == 1,
-				Quality:   a.quality,
-				Source:    "app",
-				Headers:   headers,
-				Thumbnail: poster,
-			}
-			if opts.Quality == "best" {
-				opts.Quality = ""
-			}
-			stream := isStream
+			opts := a.barOptions()
+			opts.SubsOnly = false // the button says to download the media
+			opts.Audio = a.audioIdx == 1
+			opts.Headers, opts.Thumbnail = headers, poster
 			settingsSnap := *a.settings
-			var it *item
-			onDone := func(res core.Result) {
+			it, started := a.startOnce(targetURL, opts, func(it *item, res core.Result) {
 				// The CDN turned our own requests away but serves the page's:
 				// download again from inside the page.
-				if stream && res.Err != nil && strings.Contains(res.Err.Error(), "403") && it != nil {
+				if isStream && res.Err != nil && strings.Contains(res.Err.Error(), "403") {
 					a.downloadThroughPage(it, targetURL, settingsSnap)
 				}
+			})
+			if !started {
+				a.toasts = append(a.toasts, startedText(0, 1))
+				return
 			}
-			it = a.startWithOptions(targetURL, opts, onDone)
-			if it != nil {
-				if title != "" {
-					it.title, it.titled = title, true
-				}
-				if poster != "" {
-					it.thumbURL = poster
-					it.thumbRef = pageURL
-					if b, ok := a.thumbs[poster]; ok {
-						it.thumb = b
-						it.asked = true
-					}
+			if title != "" {
+				it.title, it.titled = title, true
+			}
+			if poster != "" {
+				it.thumbURL = poster
+				it.thumbRef = pageURL
+				if b, ok := a.thumbs[poster]; ok {
+					it.thumb = b
+					it.asked = true
 				}
 			}
 			a.toasts = append(a.toasts, "Added to Downloads: "+firstNonEmpty(title, shortLink(targetURL)))
@@ -701,14 +704,25 @@ func (a *App) posterFor(u string) string {
 	return ""
 }
 
-// readPageInfo asks the page for its title and cover art.
-func (a *App) readPageInfo() pageInfo {
-	if a.browser == nil || a.browser.IsDestroyed() {
+// browserPage is the built-in browser's page, nil when it's closed. It is
+// safe from any goroutine.
+func (a *App) browserPage() (p *mygo.Page) {
+	mygo.RunOnMain(func() {
+		if a.browser != nil && !a.browser.IsDestroyed() {
+			p = a.browser.Page()
+		}
+	})
+	return p
+}
+
+// readPageInfo asks a page for its title and cover art.
+func readPageInfo(p *mygo.Page) pageInfo {
+	if p == nil {
 		return pageInfo{}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	v, err := a.browser.Page().EvalContext(ctx, "window.__downitPageInfo ? JSON.stringify(window.__downitPageInfo()) : ''")
+	v, err := p.EvalContext(ctx, "window.__downitPageInfo ? JSON.stringify(window.__downitPageInfo()) : ''")
 	if err != nil {
 		return pageInfo{}
 	}
@@ -759,25 +773,13 @@ func (a *App) browserView(c *ui.Context) {
 		}
 
 		// Quick sites menu.
-		sitesBtn := ui.Button(c.Key("b-sites"), "Sites ▾").Tooltip("Jump to a supported site")
-		if sitesBtn.Clicked() {
-			a.sitesMenu = !a.sitesMenu
-		}
-		ui.Popover(c, sitesBtn, &a.sitesMenu, func() {
-			ui.Column(c).Width(200).Gap(2).Children(func() {
-				for _, s := range quickSites {
-					entry := ui.Row(c.Key(s.URL)).Padding(6, 10).Radius(5)
-					if entry.Hovered() {
-						entry.Background(t.Accent).TextColor(t.AccentText)
-					}
-					if entry.Clicked() {
-						a.sitesMenu = false
-						a.navigateBrowser(s.URL)
-					}
-					entry.Children(func() { ui.Text(c, s.Name).SingleLine() })
+		ui.PopoverMenuButton(c.Key("b-sites"), "Sites", func(m *ui.Menu) {
+			for _, s := range quickSites {
+				if m.Item(s.Name).Chosen() {
+					a.navigateBrowser(s.URL)
 				}
-			})
-		})
+			}
+		}).Tooltip("Jump to a supported site")
 
 		// Browser cookies / sign-in status popover.
 		cookieBtn := a.iconButtonEl(c, "b-cookies", icCookie, "Browser Sign-ins")
@@ -872,7 +874,7 @@ func (a *App) streamsPanel(c *ui.Context) {
 	ui.Column(c).Width(310).BorderWidth(0, 0, 0, 1).BorderColor(t.Border).Background(t.Surface).Children(func() {
 		ui.Row(c).Padding(10, 12).Gap(4).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
 			ui.Text(c, fmt.Sprintf("Detected Media (%d)", len(streams))).Bold().Grow(1)
-			if len(a.detectedStreams) > 0 && a.iconButton(c, "st-clear", icClose, "Clear detected streams") {
+			if len(a.detectedStreams) > 0 && a.iconButton(c, "st-clear", icTrash, "Clear detected streams") {
 				a.clearBrowserStreams()
 			}
 			if a.iconButton(c, "st-refresh", icRefresh, "Rescan page") {
@@ -898,7 +900,7 @@ func (a *App) streamsPanel(c *ui.Context) {
 						// Cover, filling the card's width; the link it came from stays hidden.
 						ui.Box(c).Radius(6).Clip().Background(t.Surface).Center().Children(func() {
 							if cover != nil {
-								ui.Image(c, cover).Grow(1).AspectRatio(16.0/9.0).Fit(ui.Cover)
+								ui.Image(c, cover).Grow(1).AspectRatio(16.0 / 9.0).Fit(ui.Cover)
 							} else {
 								ui.Box(c).Height(88).Center().Children(func() {
 									ui.Icon(c, icFilm).FontSize(24).TextColor(t.TextMuted)
@@ -964,8 +966,9 @@ func (a *App) coverFor(u string) *ui.Bitmap {
 		return nil
 	}
 	a.thumbAsk[u] = true
+	client := a.client
 	go func() {
-		data, err := a.client.get(u)
+		data, err := client.get(u)
 		var b *ui.Bitmap
 		if err == nil {
 			b, _ = ui.DecodeBitmap(data)

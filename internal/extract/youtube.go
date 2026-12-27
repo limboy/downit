@@ -24,15 +24,15 @@ import (
 // the browse API's continuations.
 
 var (
-	reYTVideoID  = regexp.MustCompile(`^[\w-]{11}$`)
-	reYTPath     = regexp.MustCompile(`^/(?:shorts|live|embed|v|e)/([\w-]{11})`)
-	reYTChannel  = regexp.MustCompile(`^/(@[^/]+|channel/[^/]+|c/[^/]+|user/[^/]+)(/(?:videos|shorts|streams|playlists|featured))?/?$`)
-	reYTVisitor  = regexp.MustCompile(`"VISITOR_DATA":"([^"]+)"`)
-	reYTClientV  = regexp.MustCompile(`"INNERTUBE_CLIENT_VERSION":"([^"]+)"`)
-	reYTAPIKey   = regexp.MustCompile(`"INNERTUBE_API_KEY":"([^"]+)"`)
-	reYTCodecs   = regexp.MustCompile(`codecs="([^"]+)"`)
-	ytWebUA      = netx.UserAgent
-	ytVisionUA   = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+	reYTVideoID = regexp.MustCompile(`^[\w-]{11}$`)
+	reYTPath    = regexp.MustCompile(`^/(?:shorts|live|embed|v|e)/([\w-]{11})`)
+	reYTChannel = regexp.MustCompile(`^/(@[^/]+|channel/[^/]+|c/[^/]+|user/[^/]+)(/(?:videos|shorts|streams|playlists|featured))?/?$`)
+	reYTVisitor = regexp.MustCompile(`"VISITOR_DATA":"([^"]+)"`)
+	reYTClientV = regexp.MustCompile(`"INNERTUBE_CLIENT_VERSION":"([^"]+)"`)
+	reYTAPIKey  = regexp.MustCompile(`"INNERTUBE_API_KEY":"([^"]+)"`)
+	reYTCodecs  = regexp.MustCompile(`codecs="([^"]+)"`)
+	ytWebUA     = netx.UserAgent
+	ytVisionUA  = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
 )
 
 var youtubeSite = Site{
