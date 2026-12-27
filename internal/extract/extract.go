@@ -37,7 +37,7 @@ type Site struct {
 var Sites []Site
 
 func init() {
-	Sites = []Site{youtubeSite, vimeoSite, xSite, tiktokSite, redditSite, twitchSite, kickSite, soundcloudSite, dailymotionSite, streamableSite, odyseeSite, bandcampSite, bilibiliSite, archiveSite, blueskySite, peertubeSite}
+	Sites = []Site{youtubeSite, vimeoSite, xSite, tiktokSite, threadsSite, redditSite, twitchSite, kickSite, soundcloudSite, dailymotionSite, streamableSite, odyseeSite, bandcampSite, bilibiliSite, archiveSite, blueskySite, peertubeSite}
 }
 
 // ErrNoMedia means nothing downloadable was found.
@@ -139,4 +139,4 @@ func SiteName(host string) string {
 
 var knownNames = map[string]string{"ted": "TED", "vk": "VK", "vkvideo": "VK", "youtube": "YouTube", "tiktok": "TikTok", "soundcloud": "SoundCloud",
 	"twitter": "X", "x": "X", "bilibili": "Bilibili", "peertube": "PeerTube", "archive": "Internet Archive", "dailymotion": "Dailymotion",
-	"facebook": "Facebook", "instagram": "Instagram", "redd": "Reddit", "reddit": "Reddit", "imgur": "Imgur", "loom": "Loom", "tumblr": "Tumblr"}
+	"facebook": "Facebook", "instagram": "Instagram", "threads": "Threads", "redd": "Reddit", "reddit": "Reddit", "imgur": "Imgur", "loom": "Loom", "tumblr": "Tumblr"}

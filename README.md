@@ -33,17 +33,18 @@ Requires Go 1.27+ (see `go.mod`). Optional at runtime:
 ## Sites
 
 Built in: **YouTube** (videos, Shorts, live, playlists, channels), **Vimeo**
-(including unlisted links), **X**, **TikTok**, **Twitch** (live, clips, VODs),
-**Kick**, **SoundCloud**, **Dailymotion**, **Streamable**, **Odysee**,
-**Bandcamp**, **Bilibili**, **Internet Archive**, **Bluesky**, **PeerTube**, plus
-direct media links, HLS playlists, and pages that show their video plainly
+(including unlisted links), **X**, **TikTok**, **Threads**, **Reddit**, **Twitch**
+(live, clips, VODs), **Kick**, **SoundCloud**, **Dailymotion**, **Streamable**,
+**Odysee**, **Bandcamp**, **Bilibili** (videos and bangumi), **Internet Archive**,
+**Bluesky**, **PeerTube**, plus direct media links, HLS playlists (`.m3u8`),
+DASH manifests (`.mpd`), and pages that show their video plainly
 (TED, Pinterest, Imgur and Loom work this way). `downit sites` lists them.
 
-Not supported signed out: Instagram, Facebook, Threads and Reddit show nothing
-to signed-out visitors from a plain HTTP client, and Rumble sits behind a
-browser check. DRM-protected media can't be downloaded; Vimeo applies DRM to
-many public videos for signed-out viewers. A Netscape cookie file
-(`--cookies FILE`, or `downit settings cookies FILE`) signs requests in.
+Not supported signed out: Instagram and Facebook show nothing to signed-out
+visitors from a plain HTTP client, and Rumble sits behind a browser check.
+DRM-protected media can't be downloaded; Vimeo applies DRM to many public videos
+for signed-out viewers. A Netscape cookie file (`--cookies FILE`, or
+`downit settings cookies FILE`) signs requests in.
 
 ## Commands
 

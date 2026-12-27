@@ -51,6 +51,7 @@ type representationXML struct {
 	FrameRate          string              `xml:"frameRate,attr"`
 	MimeType           string              `xml:"mimeType,attr"`
 	Codecs             string              `xml:"codecs,attr"`
+	FBContentLength    int64               `xml:"FBContentLength,attr"`
 	BaseURLs           []string            `xml:"BaseURL"`
 	ContentProtections []contentProtection `xml:"ContentProtection"`
 	SegmentTemplate    *segmentTemplateXML `xml:"SegmentTemplate"`
@@ -176,6 +177,7 @@ func Parse(baseURL string, data []byte, headers map[string]string) ([]media.Form
 					VCodec:  vc,
 					ACodec:  ac,
 					TBR:     float64(rep.Bandwidth) / 1000,
+					Size:    rep.FBContentLength,
 					Headers: headers,
 					Lang:    as.Lang,
 				}

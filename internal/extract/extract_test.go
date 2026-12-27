@@ -2,6 +2,7 @@ package extract
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -115,4 +116,43 @@ func TestBilibiliBangumiMatch(t *testing.T) {
 			t.Errorf("bilibiliSite should match %s", raw)
 		}
 	}
+}
+
+func TestThreadsMatchAndParse(t *testing.T) {
+	for _, raw := range []string{
+		"https://www.threads.com/@mopadiy/post/DhabjL0kpyr",
+		"https://www.threads.net/@alice/post/C123abc",
+		"https://threads.com/t/C123abc",
+	} {
+		u, _ := url.Parse(raw)
+		if !threadsSite.Match(u) {
+			t.Errorf("threadsSite should match %s", raw)
+		}
+	}
+
+	mpd := `<?xml version="1.0" encoding="UTF-8"?><MPD type="static" mediaPresentationDuration="PT12.5S"><Period><AdaptationSet contentType="video" mimeType="video/mp4"><Representation id="v1" bandwidth="900000" codecs="avc1.64001e" width="852" height="480" FBContentLength="1234567"><BaseURL>https://cdn.example/v480.mp4</BaseURL></Representation></AdaptationSet><AdaptationSet contentType="audio" mimeType="audio/mp4"><Representation id="a1" bandwidth="128000" codecs="mp4a.40.2" FBContentLength="200000"><BaseURL>https://cdn.example/a128.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>`
+	htmlDoc := `<html><body><script type="application/json">{"require":[[{"code":"DhabjL0kpyr","taken_at":1798290704,"original_width":852,"original_height":480,"has_audio":true,"caption":{"text":"Sample Threads clip"},"user":{"username":"mopadiy","full_name":"Alice"},"video_versions":[{"type":101,"url":"https://cdn.example/prog.mp4","width":852,"height":480}],"video_dash_manifest":` + mustJSONString(mpd) + `,"image_versions2":{"candidates":[{"url":"https://cdn.example/thumb.jpg","width":640,"height":360}]}}]]}</script></body></html>`
+
+	p, err := parseThreadsHTML([]byte(htmlDoc), "DhabjL0kpyr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := buildThreadsMedia(p, "https://www.threads.com/@mopadiy/post/DhabjL0kpyr", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Site != "Threads" || m.Title != "Sample Threads clip" || m.Author != "Alice" || m.Duration != 12.5 {
+		t.Fatalf("unexpected threads media: %+v", m)
+	}
+	if len(m.Formats) != 3 {
+		t.Fatalf("expected 3 formats (dash video, dash audio, progressive), got %d: %+v", len(m.Formats), m.Formats)
+	}
+	if m.Formats[0].Size != 1234567 {
+		t.Errorf("expected FBContentLength size 1234567, got %d", m.Formats[0].Size)
+	}
+}
+
+func mustJSONString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }
