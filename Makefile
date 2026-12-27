@@ -1,4 +1,4 @@
-VERSION ?= 0.1.0
+VERSION ?= 0.1.1
 LDFLAGS := -s -w -X downit/internal/cli.Version=$(VERSION)
 
 # Signs the updates that installed apps accept; losing it strands them.

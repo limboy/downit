@@ -20,7 +20,7 @@ import (
 )
 
 // Version is set at build time with -ldflags "-X downit/internal/cli.Version=…".
-var Version = "0.1.0"
+var Version = "0.1.1"
 
 // Exit codes.
 const (

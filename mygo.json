@@ -2,7 +2,7 @@
   "name": "Downit",
   "slug": "downit",
   "identifier": "com.limboy.downit",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "main": "./cmd/downit",
   "out": "build",
   "icon": "resources/icon.png",

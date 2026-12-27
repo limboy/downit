@@ -2,6 +2,10 @@
 
 Each version's section is also its release notes, on GitHub and in the app's update window.
 
+## 0.1.1
+
+- **Finds the FFmpeg you already have.** The app said FFmpeg wasn't installed when it came from Homebrew or MacPorts, because apps opened from Finder or the Dock don't see your shell's `PATH`. Downit now looks in their folders too.
+
 ## 0.1.0
 
 The first release of Downit: save video and audio from the web.
