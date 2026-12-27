@@ -1,154 +1,108 @@
-# downit
+<div align="center">
+  <img src="resources/icon.png" width="112" alt="Downit icon">
+  <h1>Downit</h1>
+  <p><b>Save video and audio from the web. Paste a link, get a file.</b></p>
+  <p>A native desktop app, a command line, and a tool for AI agents, all in one small binary.</p>
+</div>
 
-A desktop and command-line video and audio downloader modeled on [Downbit](https://downbit.app):
-one Go binary with its own native GUI (via [MyGo](https://github.com/egoist/mygo)),
-built-in WebKit browser, extractors, and download engine (no Python, no
-yt-dlp), JSON events for scripts and agents, and an MCP server.
+![Downit downloading two videos, with finished downloads below](docs/images/downloads.png)
 
-```sh
-downit                                     # open the GUI app
-downit browse https://vimeo.com            # open the built-in browser
-downit https://youtu.be/jNQXAC9IVRw        # download, same as downit get
-downit get -a <url>                        # audio only (M4A)
-downit get -q 720 -o ~/Movies <url>
-downit formats <url>                       # then: downit get -f 137+140 <url>
-```
+## Why Downit
 
-## Build
+- **It's self-contained.** Downit is one Go binary of about 16 MB with its own site
+  extractors and download engine. There is no Python and no yt-dlp to keep working.
+- **It catches what a pasted link can't.** Open the page in the built-in browser, sign in
+  if you need to, press play, and Downit lists the media it finds.
+- **Interrupted downloads aren't lost.** Pause, quit or lose your connection, then resume
+  where the download stopped.
+- **The app and the command line are the same program.** They share settings, sign-ins and
+  history, so you can click today and script tomorrow.
 
-```sh
-make            # → bin/downit
-make app        # → build/Downit.app (macOS bundle via mygo)
-make install    # → ~/.local/bin/downit
-make test
-```
+## What it does
 
-Requires Go 1.27+ (see `go.mod`). Optional at runtime:
+### Catches media as you browse
 
-- **FFmpeg** joins separate video and sound, converts (`--to`), cuts (`--section`),
-  removes sponsors and writes metadata. `downit ffmpeg install` fetches a build
-  into Downit's folder, or it uses one on your `PATH`. Without it, Downit saves
-  what sites send (e.g. `.ts` for HLS) and picks formats that need no joining.
+Play a video in the Browser tab and its streams show up beside the page, ready to download.
+Your sign-ins there carry over to downloads.
 
-## Sites
+![The built-in browser playing a video, with the detected streams listed beside it](docs/images/browser.png)
 
-Built in: **YouTube** (videos, Shorts, live, playlists, channels), **Vimeo**
-(including unlisted links), **X**, **TikTok**, **Threads**, **Reddit**, **Twitch**
-(live, clips, VODs), **Kick**, **SoundCloud**, **Dailymotion**, **Streamable**,
-**Odysee**, **Bandcamp**, **Bilibili** (videos and bangumi), **Internet Archive**,
-**Bluesky**, **PeerTube**, plus direct media links, HLS playlists (`.m3u8`),
-DASH manifests (`.mpd`), and pages that show their video plainly
-(TED, Pinterest, Imgur and Loom work this way). `downit sites` lists them.
+### Lets you choose exactly what to save
 
-Not supported signed out: Instagram and Facebook show nothing to signed-out
-visitors from a plain HTTP client, and Rumble sits behind a browser check.
-DRM-protected media can't be downloaded; Vimeo applies DRM to many public videos
-for signed-out viewers. A Netscape cookie file (`--cookies FILE`, or
-`downit settings cookies FILE`) signs requests in.
+Inspect a link to pick the quality and format, keep only a section, choose subtitles, or
+select items from a playlist.
 
-## Commands
+![The Inspect dialog, with quality, format and trim choices for a video](docs/images/inspect.png)
 
-| Command | |
-|---|---|
-| `downit` / `downit open` | open the desktop app window |
-| `downit browse [url]` | open the app's built-in browser |
-| `downit <url>…` / `downit get <url>…` | download one or more links |
-| `downit info <url>` | title, qualities, subtitles, playlist items |
-| `downit formats <url>` | formats a link offers, for `-f` |
-| `downit list` | downloads so far (`--failed`, `--clear`, `-n N`) |
-| `downit subs [add\|remove\|check]` | subscriptions to channels and playlists |
-| `downit settings [key [value]]` | show or change settings; `settings reset [key]` |
-| `downit sites` | sites with their own extractors |
-| `downit ffmpeg [install\|remove]` | the FFmpeg that converts |
-| `downit mcp` | serve AI agents over MCP on stdio |
+### And also
 
-`downit get` flags: `-o DIR`, `-a`, `-q best|2160|…|360`, `-f IDS`, `--to FORMAT`,
-`-i FILE|-`, `--items 1,3,5-7`, `--section 1:00-2:30`, `--subs en,de|all|auto`,
-`--subs-only`, `--sub-files`, `--sub-format vtt|srt`,
-`--sponsors-remove default`, `--sponsors-mark …`, `--name TEMPLATE`, `--cookies FILE`,
-`--no-cookies`, `--rate 2M`, `--proxy URL`, `--force`, `--media-server`, `--json`, `--quiet`.
-Flags can go before or after links.
+- **Follows channels and playlists**, and downloads what's new.
+- **Cuts sponsors** out of YouTube videos, using SponsorBlock.
+- **Records live streams** until you stop them.
+- **Extracts audio** as M4A, MP3, Opus, FLAC or WAV, with title and artwork.
+- **Organizes files** for Plex, Jellyfin, Emby and Kodi.
 
-### Output for scripts
+## Supported sites
 
-`--json` prints one event per line:
+YouTube, Vimeo, X, TikTok, Threads, Reddit, Twitch, Kick, SoundCloud, Dailymotion,
+Streamable, Odysee, Bandcamp, Bilibili, Internet Archive, Bluesky and PeerTube, plus direct
+media links, HLS and DASH streams, and pages that show their video plainly.
 
-```
-{"event":"start","url":"https://…"}
-{"event":"info","title":"…","site":"YouTube","quality":"1080p","ext":"mp4","path":"/Users/…/Title.mp4"}
-{"event":"progress","fraction":0.42,"downloaded":44040192,"total":104857600,"speed":6291456,"eta":9}
-{"event":"process","stage":"Merging"}
-{"event":"done","path":"/Users/…/Title.mp4","size":104857600,"seconds":17.2}
-```
+**What to expect:**
 
-Others: `playlist` (title, items, count), `error` (url, error), `stopped` (url; path for
-a saved live recording). A skipped file's `done` has `"skipped": true`. `--quiet`
-prints only file paths.
+- DRM-protected media (Netflix, Disney+, Spotify and the like) can't be downloaded.
+- Some sites, including YouTube and Vimeo, may ask you to sign in, depending on the video and
+  your network. Sign in from the Browser tab, or pass a cookie file.
+- Instagram and Facebook have no extractor of their own, because they show nothing to
+  signed-out visitors.
 
-Exit codes: `0` done, `1` a download failed, `2` bad usage, `130` stopped with Ctrl-C
-(run it again to resume).
+## Get started
 
-### Live streams
-
-A live HLS stream records until Ctrl-C, which saves the file; a second Ctrl-C
-discards it.
-
-### Subscriptions
+There are no prebuilt downloads yet. Building takes [Go](https://go.dev/dl/) 1.27.3 or newer:
 
 ```sh
-downit subs add https://www.youtube.com/@channel   # what's there now counts as seen (--all: download it all)
-downit subs                                        # numbered list
-downit subs check                                  # download what's new
-downit subs remove 2
-0 * * * * downit subs check --quiet                # cron: every hour
+git clone https://github.com/limboy/downit.git
+cd downit
+make app        # the macOS app, under build/
+make install    # the downit command, in ~/.local/bin
 ```
 
-### AI agents
+[FFmpeg](https://ffmpeg.org) is optional but recommended. The best qualities often come as
+separate video and sound, and FFmpeg joins them. It also converts, trims and tags files.
+Downit uses the one on your `PATH`, or installs its own with `downit ffmpeg install`.
+
+## From the command line
+
+```sh
+downit                                  # open the app
+downit <url>                            # download a link
+downit get -a <url>                     # audio only
+downit get -q 720 -o ~/Movies <url>     # up to 720p, into a folder
+downit get --section 1:00-2:30 <url>    # just this part
+downit subs add <channel-url>           # follow a channel
+```
+
+Add `--json` for one event per line, made for scripts. The
+[reference](docs/reference.md) covers the commands, flags and settings.
+
+## For AI agents
+
+Downit is also an [MCP](https://modelcontextprotocol.io) server. Add it to your agent's
+configuration, and it can look up links, download media and read subtitles:
 
 ```json
 {"mcpServers": {"downit": {"command": "downit", "args": ["mcp"]}}}
 ```
 
-Tools: `get_media_info`, `download`, `get_subtitles`, `list_downloads`,
-`list_subscriptions`, `subscribe`, `unsubscribe`. Files always go to the settings
-folder; links to this computer or its network are refused; live streams don't
-record; a download call takes up to 50 playlist items.
+## Development
 
-## Settings and files
+`make` builds `bin/downit`, and `make test` runs the checks. The
+[reference](docs/reference.md#how-it-works) has a map of the code.
 
-`downit settings` lists everything: folder, file-name template, site/playlist
-folders, media-server layout, skip existing, video/audio, quality, prefer H.264,
-formats, metadata, thumbnails, file dates, sponsors, subtitles, downloads at once,
-connections per download, speed limit, proxy, and a cookie file with your sign-ins.
+Downit is modeled on [Downbit](https://downbit.app), and its interface is built with
+[MyGo](https://github.com/egoist/mygo).
 
-Settings, the library, the app's unfinished downloads and subscriptions live in
-`~/Library/Application Support/Downit` (macOS), `%AppData%\Downit` (Windows) or
-`~/.config/Downit` (Linux). Set `DOWNIT_HOME` to use another folder.
+---
 
-## How it works
-
-```
-cmd/downit        entry point (opens window with no args, or runs CLI)
-internal/app       MyGo native GUI: Downloads, Browser (WKWebView), Inspect, Subscriptions, Settings
-internal/cli       commands, flag parsing, terminal output
-internal/core      the get pipeline: pick formats → fetch → merge/cut/sponsors/convert/tag → file
-internal/extract   site extractors (YouTube, Vimeo, X, TikTok, Twitch, …), direct links, HLS, any page
-internal/download  multi-connection resumable HTTP, HLS (AES-128, fMP4, live)
-internal/hls       playlist parser
-internal/ff        FFmpeg operations and installer
-internal/sponsor   SponsorBlock
-internal/naming    file-name templates and media-server layout (.nfo, -thumb.jpg)
-internal/mcp       MCP server
-internal/store     library and subscriptions
-internal/config    settings
-```
-
-Downloads split files into ranges fetched over several connections and record
-finished chunks in `<file>.part.json`, so an interrupted download picks up where
-it stopped. DRM-protected media can't be downloaded.
-
-## Desktop App Features
-
-- **Downloads**: Paste links (or drop `.txt` files of links), inspect available formats/subtitles/playlist items (`Inspect` / `⌘I`), filter by status, view full error details, and manage live recordings. Paused and unfinished downloads stay in the list, paused, when you quit, and resume where they stopped. Playlists download top to bottom.
-- **Browser**: Built-in WebKit browser (`⌘2`) that intercepts media streams (`.m3u8`, `.mpd`, `.mp4`, audio) as you play them and syncs sign-in cookies (`browser-cookies.txt`) with your downloads. `⌘L`, `⌘R`, `⌘[` and `⌘]` work as in other browsers.
-- **Subscriptions & Settings**: Follow channels/playlists with hourly background checks, and share all settings (`browser-cookies`, `keep-awake`, FFmpeg, formats, proxy, templates) with the CLI.
+Download only what you have the right to save. The screenshots show
+[Blender Studio](https://studio.blender.org) open movies.
