@@ -74,7 +74,8 @@ make install    # the downit command, in ~/.local/bin
 
 [FFmpeg](https://ffmpeg.org) is optional but recommended. The best qualities often come as
 separate video and sound, and FFmpeg joins them. It also converts, trims and tags files.
-Downit uses the one on your `PATH`, or installs its own with `downit ffmpeg install`.
+Downit uses the one on your `PATH` or from Homebrew or MacPorts, or installs its own with
+`downit ffmpeg install`.
 
 ## From the command line
 

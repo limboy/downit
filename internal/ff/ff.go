@@ -32,13 +32,30 @@ func exe(name string) string {
 // Installed is where `downit ffmpeg install` puts FFmpeg.
 func Installed() string { return filepath.Join(config.Dir(), "bin", exe("ffmpeg")) }
 
-// Path finds FFmpeg: Downit's own copy first, then PATH. "" if none.
+// systemDirs are where package managers put FFmpeg. An app opened from Finder
+// or the Dock doesn't get the shell's PATH, so these are checked as well.
+var systemDirs = []string{
+	"/opt/homebrew/bin", // Homebrew on Apple silicon
+	"/usr/local/bin",    // Homebrew on Intel, manual installs
+	"/opt/local/bin",    // MacPorts
+}
+
+// Path finds FFmpeg: Downit's own copy first, then PATH, then the usual
+// install folders. "" if none.
 func Path() string {
 	if fi, err := os.Stat(Installed()); err == nil && !fi.IsDir() {
 		return Installed()
 	}
-	p, _ := exec.LookPath("ffmpeg")
-	return p
+	if p, err := exec.LookPath("ffmpeg"); err == nil {
+		return p
+	}
+	for _, dir := range systemDirs {
+		// With a full path, LookPath only checks that it can be run.
+		if p, err := exec.LookPath(filepath.Join(dir, exe("ffmpeg"))); err == nil {
+			return p
+		}
+	}
+	return ""
 }
 
 // Version returns FFmpeg's first version line.
