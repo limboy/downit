@@ -18,7 +18,7 @@ import (
 const (
 	sidebarWidth      = 200
 	sidebarToggleSize = 28
-	sidebarAnimDur    = 220 * time.Millisecond
+	sidebarAnimDur    = 140 * time.Millisecond
 )
 
 func toggleSidebarShortcut() string {
