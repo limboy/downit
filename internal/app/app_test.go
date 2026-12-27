@@ -148,6 +148,37 @@ func TestInspectModal(t *testing.T) {
 		t.Errorf("inspect modal texts %q", tt.Texts())
 	}
 
+	if !tt.HasText("Video · Best (1080p)") || !tt.HasText("Automatic (MP4)") {
+		t.Errorf("quality and file type missing: %q", tt.Texts())
+	}
+
+	// An exact format is chosen from the quality menu, and names the file type.
+	if err := tt.Click("Video · Best (1080p)"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if tt.HasText("Video · 720p") {
+		t.Errorf("offers a quality the link doesn't have: %q", tt.Texts())
+	}
+	if err := tt.Click("Exact format"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(time.Second)
+	if err := tt.Click(a.inspect.formats[1].label); err != nil {
+		t.Fatalf("pick format: %v (%q)", err, tt.Texts())
+	}
+	tt.Frame()
+	if a.inspect.formatID != "140" || !tt.HasText("Automatic (M4A)") {
+		t.Errorf("format %q, texts %q", a.inspect.formatID, tt.Texts())
+	}
+
+	// A trim that can't be is said so.
+	a.inspect.trimFrom, a.inspect.trimTo = "1:00", "0:30"
+	tt.Frame()
+	if !tt.HasText("The end has to come after the start") {
+		t.Errorf("trim error missing: %q", tt.Texts())
+	}
+
 	// Switch to playlist inspection.
 	a.inspect.media = &media.Media{
 		Title:      "My Playlist",
@@ -162,6 +193,55 @@ func TestInspectModal(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("Download (1)") || !tt.HasText("1. First Video (00:30)") {
 		t.Errorf("playlist inspect texts %q", tt.Texts())
+	}
+}
+
+func TestInspectHelpers(t *testing.T) {
+	video := func(hs ...int) (fs []media.Format) {
+		for _, h := range hs {
+			fs = append(fs, media.Format{Height: h, VCodec: "avc1"})
+		}
+		return
+	}
+	for _, tc := range []struct {
+		fs           []media.Format
+		cur, want, q string
+	}{
+		{video(720), "1080", "Best (720p)", "best"},
+		{video(1080, 720, 360), "480", "Best (1080p),720p,360p", "480"},
+		{video(1080, 720), "360", "Best (1080p),720p", "720"},
+		{video(0), "720", "Best,2160p (4K),1440p,1080p,720p,480p,360p", "720"},
+	} {
+		got, q := offeredQualities(tc.fs, tc.cur)
+		var labels []string
+		for _, ch := range got {
+			labels = append(labels, ch.label)
+		}
+		if s := strings.Join(labels, ","); s != tc.want || q != tc.q {
+			t.Errorf("offeredQualities(%v, %s) = %s, %s", tc.fs, tc.cur, s, q)
+		}
+	}
+	for _, tc := range []struct{ from, to, section string }{
+		{"", "", ""}, {"0:30", "1:45", "0:30-1:45"}, {"1:00", "", "1:00-"}, {"", "0:10", "-0:10"},
+		{"x", "", "!"}, {"0:30", "0:20", "!"}, {"3:00", "", "!"},
+	} {
+		st := inspectState{trimFrom: tc.from, trimTo: tc.to}
+		got, fromErr, toErr := st.trim(125)
+		problem := fromErr + toErr
+		if (problem != "") != (tc.section == "!") || (problem == "" && got != tc.section) {
+			t.Errorf("trim(%q, %q) = %q, %q", tc.from, tc.to, got, problem)
+		}
+	}
+	for _, tc := range [][3]string{
+		{"Same text", "Same text", ""},
+		{"Cut here…", "Cut here and more", "and more"},
+		{"Longer title", "Longer", ""},
+		{"Go", "Gophers are nice", "Gophers are nice"},
+		{"Title", "Something else", "Something else"},
+	} {
+		if got := extraDescription(tc[0], tc[1]); got != tc[2] {
+			t.Errorf("extraDescription(%q, %q) = %q", tc[0], tc[1], got)
+		}
 	}
 }
 
