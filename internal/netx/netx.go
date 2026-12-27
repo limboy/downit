@@ -19,6 +19,7 @@ import (
 	"time"
 
 	utls "github.com/refraction-networking/utls"
+	"golang.org/x/net/http2"
 )
 
 // UserAgent is sent with every request; many sites refuse unknown clients.
@@ -28,28 +29,75 @@ const UserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/5
 type Options struct {
 	Proxy      string
 	CookieFile string
+	PublicOnly bool // refuse connections and redirects to local/private addresses
 }
+
+var errFallbackH1 = errors.New("fallback to http/1.1")
 
 // NewClient returns a client with the proxy and cookie file applied.
 // Its TLS handshakes present a Chrome fingerprint: Cloudflare and other
 // bot filters block handshakes that plainly look like Go's.
 func NewClient(o Options) (*http.Client, error) {
+	baseDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if o.PublicOnly {
+			return dialPublic(ctx, network, addr)
+		}
+		d := net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+		return d.DialContext(ctx, network, addr)
+	}
+
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.MaxIdleConns = 128
 	tr.MaxIdleConnsPerHost = 32
 	tr.ResponseHeaderTimeout = 30 * time.Second
-	if o.Proxy == "" {
-		tr.DialTLSContext = chromeDialTLS
-		tr.ForceAttemptHTTP2 = false
-	}
+	tr.DialContext = baseDial
+
+	var rt http.RoundTripper = tr
 	if o.Proxy != "" {
 		pu, err := url.Parse(o.Proxy)
 		if err != nil || pu.Host == "" {
 			return nil, fmt.Errorf("proxy %q is not a URL like socks5://127.0.0.1:1080", o.Proxy)
 		}
 		tr.Proxy = http.ProxyURL(pu)
+	} else {
+		tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return chromeDialTLS(ctx, baseDial, network, addr, []string{"http/1.1"})
+		}
+		tr.ForceAttemptHTTP2 = false
+		ct := &chromeTransport{
+			h1: tr,
+			h2: &http2.Transport{
+				AllowHTTP:          false,
+				ReadIdleTimeout:    30 * time.Second,
+				PingTimeout:        15 * time.Second,
+				DisableCompression: false,
+				DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+					conn, err := chromeDialTLS(ctx, baseDial, network, addr, []string{"h2", "http/1.1"})
+					if err != nil {
+						return nil, err
+					}
+					uconn := conn.(*utls.UConn)
+					if uconn.ConnectionState().NegotiatedProtocol != "h2" {
+						uconn.Close()
+						return nil, errFallbackH1
+					}
+					return uconn, nil
+				},
+			},
+			h1Only: map[string]bool{},
+		}
+		rt = ct
 	}
-	c := &http.Client{Transport: uaTransport{tr}}
+
+	c := &http.Client{Transport: uaTransport{rt}}
+	if o.PublicOnly {
+		c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return CheckPublic(req.Context(), req.URL.String())
+		}
+	}
 	if o.CookieFile != "" {
 		jar, err := LoadCookies(o.CookieFile)
 		if err != nil {
@@ -58,6 +106,42 @@ func NewClient(o Options) (*http.Client, error) {
 		c.Jar = jar
 	}
 	return c, nil
+}
+
+type chromeTransport struct {
+	h1     *http.Transport
+	h2     *http2.Transport
+	mu     sync.RWMutex
+	h1Only map[string]bool
+}
+
+func (ct *chromeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !strings.EqualFold(req.URL.Scheme, "https") {
+		return ct.h1.RoundTrip(req)
+	}
+	host := strings.ToLower(req.URL.Host)
+	ct.mu.RLock()
+	forceH1 := ct.h1Only[host]
+	ct.mu.RUnlock()
+	if forceH1 {
+		return ct.h1.RoundTrip(req)
+	}
+	resp, err := ct.h2.RoundTrip(req)
+	if errors.Is(err, errFallbackH1) {
+		ct.mu.Lock()
+		if len(ct.h1Only) > 512 {
+			ct.h1Only = map[string]bool{}
+		}
+		ct.h1Only[host] = true
+		ct.mu.Unlock()
+		return ct.h1.RoundTrip(req)
+	}
+	return resp, err
+}
+
+func (ct *chromeTransport) CloseIdleConnections() {
+	ct.h1.CloseIdleConnections()
+	ct.h2.CloseIdleConnections()
 }
 
 type uaTransport struct{ http.RoundTripper }
@@ -78,21 +162,25 @@ func (t uaTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return t.RoundTripper.RoundTrip(r)
 }
 
+func (t uaTransport) CloseIdleConnections() {
+	if c, ok := t.RoundTripper.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
+}
+
+type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
 // chromeDialTLS dials and handshakes as Chrome would, so firewall rules
 // that read the handshake let Downit's own downloads through.
-func chromeDialTLS(ctx context.Context, network, addr string) (net.Conn, error) {
+func chromeDialTLS(ctx context.Context, dial dialFunc, network, addr string, alpnProtos []string) (net.Conn, error) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
-	d := net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
-	conn, err := d.DialContext(ctx, network, addr)
+	conn, err := dial(ctx, network, addr)
 	if err != nil {
 		return nil, err
 	}
-	// HTTP/1.1 only: net/http speaks HTTP/1.1 on a connection of its own,
-	// so the negotiated protocol has to match. The preset's ALPN extension
-	// is rewritten before the hello is sent.
 	cfg := &utls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
 	uconn := utls.UClient(conn, cfg, utls.HelloChrome_Auto)
 	if err := uconn.BuildHandshakeState(); err != nil {
@@ -101,7 +189,7 @@ func chromeDialTLS(ctx context.Context, network, addr string) (net.Conn, error) 
 	}
 	for _, ext := range uconn.Extensions {
 		if alpn, ok := ext.(*utls.ALPNExtension); ok {
-			alpn.AlpnProtocols = []string{"http/1.1"}
+			alpn.AlpnProtocols = alpnProtos
 		}
 	}
 	uconn.SetDeadline(time.Now().Add(15 * time.Second))
@@ -111,6 +199,47 @@ func chromeDialTLS(ctx context.Context, network, addr string) (net.Conn, error) 
 	}
 	uconn.SetDeadline(time.Time{})
 	return uconn, nil
+}
+
+func dialPublic(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkPublicHost(host); err != nil {
+		return nil, err
+	}
+	var ips []net.IP
+	if ip := net.ParseIP(host); ip != nil {
+		if err := CheckPublicIP(ip, host); err != nil {
+			return nil, err
+		}
+		ips = []net.IP{ip}
+	} else {
+		resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(resolved) == 0 {
+			return nil, fmt.Errorf("no addresses for %s", host)
+		}
+		for _, r := range resolved {
+			if err := CheckPublicIP(r.IP, host); err != nil {
+				return nil, err
+			}
+			ips = append(ips, r.IP)
+		}
+	}
+	d := net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	var lastErr error
+	for _, ip := range ips {
+		conn, err := d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
 }
 
 // LoadCookies reads a Netscape cookie file (the format browser extensions
@@ -125,8 +254,9 @@ func LoadCookies(path string) (http.CookieJar, error) {
 	byURL := map[string][]*http.Cookie{}
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	now := time.Now()
 	for sc.Scan() {
-		line := sc.Text()
+		line := strings.TrimRight(sc.Text(), "\r\n")
 		httpOnly := false
 		if strings.HasPrefix(line, "#HttpOnly_") {
 			line, httpOnly = strings.TrimPrefix(line, "#HttpOnly_"), true
@@ -140,13 +270,16 @@ func LoadCookies(path string) (http.CookieJar, error) {
 		}
 		domain := p[0]
 		exp, _ := strconv.ParseInt(p[4], 10, 64)
-		val := strings.ReplaceAll(p[6], `"`, "")
+		val := p[6]
 		c := &http.Cookie{Name: p[5], Value: val, Path: p[2], Secure: strings.EqualFold(p[3], "TRUE"), HttpOnly: httpOnly}
 		if exp > 0 {
 			c.Expires = time.Unix(exp, 0)
+			if c.Expires.Before(now) {
+				continue
+			}
 		}
 		host := strings.TrimPrefix(domain, ".")
-		if strings.HasPrefix(domain, ".") {
+		if strings.HasPrefix(domain, ".") || strings.EqualFold(p[1], "TRUE") {
 			c.Domain = host
 		}
 		u := "https://" + host + "/"
@@ -156,7 +289,10 @@ func LoadCookies(path string) (http.CookieJar, error) {
 		return nil, err
 	}
 	for u, cs := range byURL {
-		pu, _ := url.Parse(u)
+		pu, err := url.Parse(u)
+		if err != nil || pu.Host == "" {
+			continue
+		}
 		jar.SetCookies(pu, cs)
 	}
 	return jar, nil
@@ -350,6 +486,35 @@ func SaveCookies(path string, cookies []Cookie) error {
 	return os.Rename(tmp, path)
 }
 
+var cgnatNet = func() *net.IPNet {
+	_, n, _ := net.ParseCIDR("100.64.0.0/10")
+	return n
+}()
+
+func checkPublicHost(host string) error {
+	h := strings.ToLower(strings.TrimSuffix(host, "."))
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
+		return fmt.Errorf("%s is on this computer or network", host)
+	}
+	return nil
+}
+
+// CheckPublicIP rejects loopback, private, link-local, CGNAT, multicast and unspecified IPs.
+func CheckPublicIP(ip net.IP, host string) error {
+	if ip == nil {
+		return fmt.Errorf("%s is not a valid address", host)
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() ||
+		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsInterfaceLocalMulticast() ||
+		cgnatNet.Contains(ip) {
+		return fmt.Errorf("%s is on this computer or network", host)
+	}
+	return nil
+}
+
 // CheckPublic refuses URLs that point at this computer or the local network.
 func CheckPublic(ctx context.Context, raw string) error {
 	u, err := url.Parse(raw)
@@ -357,16 +522,19 @@ func CheckPublic(ctx context.Context, raw string) error {
 		return fmt.Errorf("%q is not a web link", raw)
 	}
 	host := u.Hostname()
-	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".local") {
-		return fmt.Errorf("%s is on this computer or network", host)
+	if err := checkPublicHost(host); err != nil {
+		return err
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return CheckPublicIP(ip, host)
 	}
 	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil {
 		return err
 	}
 	for _, ip := range ips {
-		if ip.IP.IsLoopback() || ip.IP.IsPrivate() || ip.IP.IsLinkLocalUnicast() || ip.IP.IsUnspecified() || ip.IP.IsLinkLocalMulticast() {
-			return fmt.Errorf("%s is on this computer or network", host)
+		if err := CheckPublicIP(ip.IP, host); err != nil {
+			return err
 		}
 	}
 	return nil

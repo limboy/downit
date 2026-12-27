@@ -86,6 +86,19 @@ const streamSnifferScript = `(() => {
 	};
 
 	const seen = new Map();
+	const addSeen = (entry) => {
+		const prev = seen.get(entry.url);
+		if (prev) {
+			if (entry.dur > 0 && !prev.dur) prev.dur = entry.dur;
+			if (entry.poster && !prev.poster) prev.poster = entry.poster;
+			return;
+		}
+		if (seen.size >= 60) {
+			const oldest = seen.keys().next().value;
+			if (oldest !== undefined) seen.delete(oldest);
+		}
+		seen.set(entry.url, entry);
+	};
 	const report = (u, ct, src, dur, poster) => {
 		try {
 			const abs = new URL(u, location.href).href;
@@ -94,13 +107,7 @@ const streamSnifferScript = `(() => {
 			const d = (typeof dur === "number" && Number.isFinite(dur) && dur > 0) ? dur : 0;
 			const p = (typeof poster === "string" && /^https?:/i.test(poster)) ? poster : "";
 			if (window === window.top) {
-				const prev = seen.get(abs);
-				if (prev) {
-					if (d > 0 && !prev.dur) prev.dur = d;
-					if (p && !prev.poster) prev.poster = p;
-				} else if (seen.size < 60) {
-					seen.set(abs, { url: abs, kind, ct: ct || "", src: src || "", dur: d, poster: p });
-				}
+				addSeen({ url: abs, kind, ct: ct || "", src: src || "", dur: d, poster: p });
 			} else {
 				window.top.postMessage({ __downitStream: { url: abs, kind, ct: ct || "", src: src || "", dur: d, poster: p } }, "*");
 			}
@@ -135,17 +142,32 @@ const streamSnifferScript = `(() => {
 		window.addEventListener("message", (ev) => {
 			const d = ev && ev.data && ev.data.__downitStream;
 			if (!d || !d.url) return;
-			const prev = seen.get(d.url);
-			if (prev) {
-				if (d.dur > 0 && !prev.dur) prev.dur = d.dur;
-				if (d.poster && !prev.poster) prev.poster = d.poster;
-			} else if (seen.size < 60) {
-				seen.set(d.url, d);
-			}
+			addSeen(d);
 		});
 		window.__downitStreams = () => Array.from(seen.values());
 		window.__downitClearStreams = () => seen.clear();
 		window.__downitPageInfo = pageInfo;
+
+		// Clear stale streams when SPAs navigate to another route/video.
+		let lastLoc = location.pathname + location.search;
+		const onRouteChange = () => {
+			const cur = location.pathname + location.search;
+			if (cur !== lastLoc) {
+				lastLoc = cur;
+				seen.clear();
+			}
+		};
+		for (const fn of ["pushState", "replaceState"]) {
+			const orig = history[fn];
+			if (typeof orig === "function") {
+				history[fn] = function() {
+					const r = orig.apply(this, arguments);
+					onRouteChange();
+					return r;
+				};
+			}
+		}
+		window.addEventListener("popstate", onRouteChange);
 	}
 
 	const origFetch = window.fetch;
@@ -267,11 +289,26 @@ func (a *App) initBrowser() {
 	})
 }
 
+func streamsEqual(a, b []detectedStream) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *App) pollBrowserStreams() {
 	if a.browser == nil || a.browser.IsDestroyed() {
 		return
 	}
 	p := a.browser.Page()
+	prevStreams := append([]detectedStream(nil), a.detectedStreams...)
+	prevPoster := a.browserPoster
+	prevSite := a.browserSite
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -297,6 +334,10 @@ func (a *App) pollBrowserStreams() {
 				}
 			}
 		}
+		changed := !streamsEqual(streams, prevStreams) || (poster != "" && poster != prevPoster) || (site != "" && site != prevSite)
+		if !changed {
+			return
+		}
 		a.update(func() {
 			a.detectedStreams = streams
 			if poster != "" {
@@ -310,14 +351,45 @@ func (a *App) pollBrowserStreams() {
 	}()
 }
 
+func (a *App) clearBrowserStreams() {
+	a.detectedStreams = nil
+	if a.browser != nil && !a.browser.IsDestroyed() {
+		p := a.browser.Page()
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_, _ = p.EvalContext(ctx, "window.__downitClearStreams && window.__downitClearStreams()")
+		}()
+	}
+}
+
 func (a *App) probeMissingStreams(streams []detectedStream) {
 	if a.streamMeta == nil {
 		a.streamMeta = map[string]*streamInfo{}
+	}
+	if len(a.streamMeta) > 256 {
+		keep := map[string]bool{}
+		for _, st := range streams {
+			keep[st.URL] = true
+		}
+		for u := range a.streamMeta {
+			if !keep[u] {
+				delete(a.streamMeta, u)
+			}
+		}
 	}
 	pageURL := a.browserURL
 	ua := ""
 	if a.browser != nil {
 		ua = a.browser.Page().UserAgent()
+	}
+	var proxy, cookieFile string
+	if a.settings != nil {
+		proxy = a.settings.Proxy
+		cookieFile = config.ExpandHome(a.settings.Cookies)
+		if cookieFile == "" && a.settings.BrowserCookies {
+			cookieFile = config.File("browser-cookies.txt")
+		}
 	}
 	for _, st := range streams {
 		info, ok := a.streamMeta[st.URL]
@@ -337,24 +409,19 @@ func (a *App) probeMissingStreams(streams []detectedStream) {
 			continue
 		}
 		a.streamMeta[st.URL] = &streamInfo{probing: true}
-		go a.probeStreamDuration(st, pageURL, ua)
+		go a.probeStreamDuration(st, pageURL, ua, proxy, cookieFile)
 	}
 }
 
-func (a *App) probeStreamDuration(st detectedStream, pageURL, ua string) {
+func (a *App) probeStreamDuration(st detectedStream, pageURL, ua, proxy, cookieFile string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 
-	var proxy, cookieFile string
-	if a.settings != nil {
-		proxy = a.settings.Proxy
-		cookieFile = config.ExpandHome(a.settings.Cookies)
-		if cookieFile == "" && a.settings.BrowserCookies {
-			cookieFile = config.File("browser-cookies.txt")
-		}
+	var client *http.Client
+	if a.client != nil {
+		client = a.client.forProbe(proxy, cookieFile)
 	}
-	client, err := netx.NewClient(netx.Options{Proxy: proxy, CookieFile: cookieFile})
-	if err != nil {
+	if client == nil {
 		client = &http.Client{Timeout: 6 * time.Second}
 	}
 	headers := map[string]string{}
@@ -596,12 +663,13 @@ func (a *App) downloadFromBrowser(targetURL, title string, isStream bool) {
 				opts.Quality = ""
 			}
 			stream := isStream
+			settingsSnap := *a.settings
 			var it *item
 			onDone := func(res core.Result) {
 				// The CDN turned our own requests away but serves the page's:
 				// download again from inside the page.
 				if stream && res.Err != nil && strings.Contains(res.Err.Error(), "403") && it != nil {
-					a.downloadThroughPage(it, targetURL)
+					a.downloadThroughPage(it, targetURL, settingsSnap)
 				}
 			}
 			it = a.startWithOptions(targetURL, opts, onDone)
@@ -802,8 +870,11 @@ func (a *App) streamsPanel(c *ui.Context) {
 	t := c.Theme()
 	streams := a.visibleStreams()
 	ui.Column(c).Width(310).BorderWidth(0, 0, 0, 1).BorderColor(t.Border).Background(t.Surface).Children(func() {
-		ui.Row(c).Padding(10, 12).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
+		ui.Row(c).Padding(10, 12).Gap(4).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
 			ui.Text(c, fmt.Sprintf("Detected Media (%d)", len(streams))).Bold().Grow(1)
+			if len(a.detectedStreams) > 0 && a.iconButton(c, "st-clear", icClose, "Clear detected streams") {
+				a.clearBrowserStreams()
+			}
 			if a.iconButton(c, "st-refresh", icRefresh, "Rescan page") {
 				a.pollBrowserStreams()
 			}
@@ -905,6 +976,7 @@ func (a *App) coverFor(u string) *ui.Bitmap {
 				return
 			}
 			a.thumbs[u] = b
+			a.pruneThumbs()
 			for _, x := range a.items {
 				if x.thumbURL == u {
 					x.thumb = b

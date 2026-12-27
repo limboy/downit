@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"downit/internal/ff"
@@ -163,14 +164,45 @@ func FetchSubtitleBody(ctx context.Context, client *http.Client, sub *media.Subt
 	if err != nil || len(pl.Segments) == 0 {
 		return body, nil
 	}
+	parts := make([]string, len(pl.Segments))
+	workers := 6
+	if workers > len(pl.Segments) {
+		workers = len(pl.Segments)
+	}
+	ch := make(chan int)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range ch {
+				if ctx.Err() != nil {
+					continue
+				}
+				sb, _, err := netx.Get(ctx, client, pl.Segments[idx].URL, headers, 4<<20)
+				if err != nil {
+					continue
+				}
+				parts[idx] = stripVTTHeader(string(sb))
+			}
+		}()
+	}
+feed:
+	for i := range pl.Segments {
+		select {
+		case ch <- i:
+		case <-ctx.Done():
+			break feed
+		}
+	}
+	close(ch)
+	wg.Wait()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	var out strings.Builder
 	out.WriteString("WEBVTT\n\n")
-	for _, seg := range pl.Segments {
-		sb, _, err := netx.Get(ctx, client, seg.URL, headers, 4<<20)
-		if err != nil {
-			continue
-		}
-		cues := stripVTTHeader(string(sb))
+	for _, cues := range parts {
 		if cues != "" {
 			out.WriteString(cues)
 			if !strings.HasSuffix(cues, "\n\n") {
@@ -407,6 +439,24 @@ func formatVTT(cues []subCue) string {
 	return b.String()
 }
 
+// safeSubLang sanitizes a subtitle language tag before using it in a file name.
+func safeSubLang(lang string) string {
+	s := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, strings.TrimSpace(lang))
+	s = strings.Trim(s, "_-")
+	if s == "" {
+		return "und"
+	}
+	if len(s) > 32 {
+		s = s[:32]
+	}
+	return s
+}
+
 func (r *Runner) subtitles(ctx context.Context, task int, m *media.Media, stem, target string, audio bool) []ff.SubFile {
 	if len(r.subLangs) == 0 || (audio && !r.O.SubsOnly) || len(m.Subtitles) == 0 {
 		return nil
@@ -423,9 +473,10 @@ func (r *Runner) subtitles(ctx context.Context, task int, m *media.Media, stem, 
 			continue
 		}
 		data, ext := ConvertSubtitle(body, ps.sub.Ext, r.subFormat)
-		p := stem + "." + ps.lang + "." + ext
+		lang := safeSubLang(ps.lang)
+		p := stem + "." + lang + "." + ext
 		if os.WriteFile(p, data, 0o644) == nil {
-			out = append(out, ff.SubFile{Path: p, Lang: ps.lang})
+			out = append(out, ff.SubFile{Path: p, Lang: lang})
 		}
 	}
 	return out
@@ -453,7 +504,7 @@ func (r *Runner) downloadSubsOnly(ctx context.Context, task int, t Target, m *me
 	if firstExt == "" {
 		firstExt = "vtt"
 	}
-	firstPath := stem + "." + picked[0].lang + "." + firstExt
+	firstPath := stem + "." + safeSubLang(picked[0].lang) + "." + firstExt
 
 	if r.S.SkipExisting && !r.O.Force && exists(firstPath) {
 		fi, _ := os.Stat(firstPath)
@@ -481,7 +532,7 @@ func (r *Runner) downloadSubsOnly(ctx context.Context, task int, t Target, m *me
 			continue
 		}
 		data, ext := ConvertSubtitle(body, ps.sub.Ext, firstExt)
-		p := stem + "." + ps.lang + "." + ext
+		p := stem + "." + safeSubLang(ps.lang) + "." + ext
 		if err := os.WriteFile(p, data, 0o644); err != nil {
 			lastErr = err
 			continue

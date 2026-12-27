@@ -21,6 +21,7 @@ type Context struct {
 	NoCookies  bool
 	Proxy      string
 	Headers    map[string]string
+	MaxItems   int // optional cap on playlist/channel entries to fetch (0 = all)
 }
 
 // Site is a built-in extractor.

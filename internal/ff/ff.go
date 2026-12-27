@@ -331,6 +331,191 @@ func ToJPEG(ctx context.Context, ff, in, out string) error {
 	return try(ctx, ff, out, []string{"-i", in, "-frames:v", "1", "-q:v", "2"})
 }
 
+// FinalizeOptions configures a single-pass FFmpeg finalize operation that
+// merges/converts inputs, embeds subtitles, writes chapters, metadata, and cover art.
+type FinalizeOptions struct {
+	Inputs    []string          // 1 combined/audio file, or [video, audio]
+	AudioOnly bool              // extract/keep audio only
+	Subs      []SubFile         // optional subtitle tracks to embed
+	Chapters  []Chapter         // optional chapters to write
+	Meta      map[string]string // optional container metadata
+	Cover     string            // optional JPEG/PNG artwork to attach
+}
+
+// Finalize performs merge/convert/embed-subs/chapters/metadata/artwork in a
+// single FFmpeg pass when possible, avoiding multiple full-file intermediate copies.
+func Finalize(ctx context.Context, ffBin, out string, o FinalizeOptions) error {
+	if len(o.Inputs) == 0 {
+		return fmt.Errorf("ffmpeg: no input files")
+	}
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(out)), ".")
+	cArgs := containerArgs(ext)
+
+	var chapFile string
+	if len(o.Chapters) > 0 {
+		var b strings.Builder
+		b.WriteString(";FFMETADATA1\n")
+		for _, ch := range o.Chapters {
+			fmt.Fprintf(&b, "[CHAPTER]\nTIMEBASE=1/1000\nSTART=%d\nEND=%d\ntitle=%s\n",
+				int64(ch.Start*1000), int64(ch.End*1000), metaEscape(ch.Title))
+		}
+		chapFile = out + ".chapters.txt"
+		if err := os.WriteFile(chapFile, []byte(b.String()), 0o644); err != nil {
+			return err
+		}
+		defer os.Remove(chapFile)
+	}
+
+	subCodec := ""
+	if len(o.Subs) > 0 && !o.AudioOnly {
+		switch ext {
+		case "mp4", "mov":
+			subCodec = "mov_text"
+		case "mkv":
+			subCodec = "srt"
+		case "webm":
+			subCodec = "webvtt"
+		}
+	}
+
+	build := func(includeCover, includeSubs bool, codecArgs []string) []string {
+		var args []string
+		for _, in := range o.Inputs {
+			args = append(args, "-i", in)
+		}
+		nextIdx := len(o.Inputs)
+
+		subStart := nextIdx
+		if includeSubs && subCodec != "" {
+			for _, s := range o.Subs {
+				args = append(args, "-i", s.Path)
+				nextIdx++
+			}
+		}
+
+		chapIdx := -1
+		if chapFile != "" {
+			chapIdx = nextIdx
+			args = append(args, "-i", chapFile)
+			nextIdx++
+		}
+
+		coverIdx := -1
+		mkvAttach := false
+		if includeCover && o.Cover != "" {
+			switch ext {
+			case "m4a", "mp3", "mp4", "mov":
+				coverIdx = nextIdx
+				args = append(args, "-i", o.Cover)
+				nextIdx++
+			case "mkv":
+				mkvAttach = true
+			}
+		}
+
+		// Stream maps
+		if o.AudioOnly {
+			if len(o.Inputs) == 2 {
+				args = append(args, "-vn", "-map", "1:a:0")
+			} else {
+				args = append(args, "-vn", "-map", "0:a:0")
+			}
+		} else if len(o.Inputs) == 2 {
+			args = append(args, "-map", "0:v:0", "-map", "1:a:0")
+		} else {
+			args = append(args, "-map", "0:v?", "-map", "0:a?")
+		}
+
+		if includeSubs && subCodec != "" {
+			for i := range o.Subs {
+				args = append(args, "-map", strconv.Itoa(subStart+i)+":0")
+			}
+		}
+		if coverIdx >= 0 {
+			args = append(args, "-map", strconv.Itoa(coverIdx)+":0")
+		}
+		if chapIdx >= 0 {
+			args = append(args, "-map_metadata", "0", "-map_chapters", strconv.Itoa(chapIdx))
+		}
+
+		args = append(args, codecArgs...)
+		if includeSubs && subCodec != "" {
+			args = append(args, "-c:s", subCodec)
+			for i, s := range o.Subs {
+				args = append(args, fmt.Sprintf("-metadata:s:s:%d", i), "language="+lang3(s.Lang))
+			}
+		}
+		if coverIdx >= 0 {
+			if o.AudioOnly {
+				args = append(args, "-c:v", "copy", "-disposition:v:0", "attached_pic")
+				if ext == "mp3" {
+					args = append(args, "-id3v2_version", "3")
+				}
+			} else {
+				args = append(args, "-c:v:1", "copy", "-disposition:v:1", "attached_pic")
+			}
+		}
+		if mkvAttach {
+			mime := "image/jpeg"
+			if strings.HasSuffix(strings.ToLower(o.Cover), ".png") {
+				mime = "image/png"
+			}
+			args = append(args, "-attach", o.Cover, "-metadata:s:t", "mimetype="+mime, "-metadata:s:t", "filename=cover"+filepath.Ext(o.Cover))
+		}
+		for k, v := range o.Meta {
+			if v != "" {
+				args = append(args, "-metadata", k+"="+v)
+			}
+		}
+		args = append(args, cArgs...)
+		return args
+	}
+
+	var codecPlans [][]string
+	switch ext {
+	case "m4a":
+		codecPlans = [][]string{{"-c:a", "copy"}, {"-c:a", "aac", "-b:a", "192k"}}
+	case "mp3":
+		codecPlans = [][]string{{"-c:a", "libmp3lame", "-q:a", "2"}}
+	case "opus":
+		codecPlans = [][]string{{"-c:a", "copy"}, {"-c:a", "libopus", "-b:a", "160k"}}
+	case "flac":
+		codecPlans = [][]string{{"-c:a", "flac"}}
+	case "wav":
+		codecPlans = [][]string{{"-c:a", "pcm_s16le"}}
+	case "webm":
+		codecPlans = [][]string{
+			{"-c:v", "copy", "-c:a", "copy"},
+			{"-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0", "-row-mt", "1", "-c:a", "libopus", "-b:a", "160k"},
+		}
+	case "mkv":
+		codecPlans = [][]string{{"-c:v", "copy", "-c:a", "copy"}}
+	default: // mp4, mov
+		codecPlans = [][]string{
+			{"-c:v:0", "copy", "-c:a", "copy"},
+			{"-c:v:0", "copy", "-c:a", "aac", "-b:a", "192k"},
+			{"-c:v:0", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k"},
+		}
+	}
+
+	var attempts [][]string
+	wantCover := o.Cover != "" && (ext == "m4a" || ext == "mp3" || ext == "mp4" || ext == "mov" || ext == "mkv")
+	wantSubs := len(o.Subs) > 0 && subCodec != ""
+	for _, plan := range codecPlans {
+		if wantCover {
+			attempts = append(attempts, build(true, wantSubs, plan))
+		}
+		attempts = append(attempts, build(false, wantSubs, plan))
+	}
+	if wantSubs {
+		// Fallback without subtitles if embedding subtitles fails on an exotic stream.
+		for _, plan := range codecPlans {
+			attempts = append(attempts, build(false, false, plan))
+		}
+	}
+	return try(ctx, ffBin, out, attempts...)
+}
+
 // ---- install ------------------------------------------------------------------
 
 func downloadURL() (string, error) {

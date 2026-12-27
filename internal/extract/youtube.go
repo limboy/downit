@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"downit/internal/media"
 	"downit/internal/netx"
@@ -33,8 +32,6 @@ var (
 	reYTCodecs   = regexp.MustCompile(`codecs="([^"]+)"`)
 	ytWebUA      = netx.UserAgent
 	ytVisionUA   = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
-	ytVisionCtx  = map[string]any{"clientName": "VISIONOS", "clientVersion": "1.02", "deviceMake": "Apple", "deviceModel": "RealityDevice17,1", "osName": "visionOS", "osVersion": "26.5.23O471", "hl": "en", "gl": "US", "userAgent": ytVisionUA}
-	ytVisionName = "101"
 )
 
 var youtubeSite = Site{
@@ -224,29 +221,101 @@ type ytPlayer struct {
 	} `json:"captions"`
 }
 
-func ytPlayerAPI(ctx context.Context, x *Context, id, visitor string) (*ytPlayer, error) {
+type ytClientProfile struct {
+	name      string
+	clientNum string
+	ua        string
+	ctx       map[string]any
+}
+
+var ytClients = []ytClientProfile{
+	{
+		name:      "VISIONOS",
+		clientNum: "101",
+		ua:        "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+		ctx: map[string]any{
+			"clientName":    "VISIONOS",
+			"clientVersion": "1.02",
+			"deviceMake":    "Apple",
+			"deviceModel":   "RealityDevice17,1",
+			"osName":        "visionOS",
+			"osVersion":     "26.5.23O471",
+			"hl":            "en",
+			"gl":            "US",
+			"userAgent":     "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+		},
+	},
+	{
+		name:      "ANDROID_VR",
+		clientNum: "28",
+		ua:        "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+		ctx: map[string]any{
+			"clientName":        "ANDROID_VR",
+			"clientVersion":     "1.60.19",
+			"deviceMake":        "Oculus",
+			"deviceModel":       "Quest 3",
+			"androidSdkVersion": 32,
+			"osName":            "Android",
+			"osVersion":         "12L",
+			"hl":                "en",
+			"gl":                "US",
+		},
+	},
+	{
+		name:      "IOS",
+		clientNum: "5",
+		ua:        "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+		ctx: map[string]any{
+			"clientName":    "IOS",
+			"clientVersion": "20.10.4",
+			"deviceMake":    "Apple",
+			"deviceModel":   "iPhone16,2",
+			"osName":        "iPhone",
+			"osVersion":     "18.3.2.22D82",
+			"hl":            "en",
+			"gl":            "US",
+		},
+	},
+	{
+		name:      "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+		clientNum: "85",
+		ua:        netx.UserAgent,
+		ctx: map[string]any{
+			"clientName":    "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+			"clientVersion": "2.0",
+			"hl":            "en",
+			"gl":            "US",
+		},
+	},
+}
+
+func ytPlayerAPI(ctx context.Context, x *Context, prof ytClientProfile, id, visitor string) (*ytPlayer, error) {
 	client := map[string]any{}
-	for k, v := range ytVisionCtx {
+	for k, v := range prof.ctx {
 		client[k] = v
 	}
 	if visitor != "" {
 		client["visitorData"] = visitor
 	}
-	body, _ := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"context":        map[string]any{"client": client},
 		"videoId":        id,
 		"contentCheckOk": true,
 		"racyCheckOk":    true,
-	})
+	}
+	if prof.name == "TVHTML5_SIMPLY_EMBEDDED_PLAYER" {
+		payload["context"].(map[string]any)["thirdParty"] = map[string]any{"embedUrl": "https://www.youtube.com/"}
+	}
+	body, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, "POST", "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", ytVisionUA)
+	req.Header.Set("User-Agent", prof.ua)
 	req.Header.Set("Origin", "https://www.youtube.com")
-	req.Header.Set("X-YouTube-Client-Name", ytVisionName)
-	req.Header.Set("X-YouTube-Client-Version", ytVisionCtx["clientVersion"].(string))
+	req.Header.Set("X-YouTube-Client-Name", prof.clientNum)
+	req.Header.Set("X-YouTube-Client-Version", prof.ctx["clientVersion"].(string))
 	if visitor != "" {
 		req.Header.Set("X-Goog-Visitor-Id", visitor)
 	}
@@ -265,6 +334,21 @@ func ytPlayerAPI(ctx context.Context, x *Context, id, visitor string) (*ytPlayer
 	return &p, nil
 }
 
+func ytHasDirectStreams(p *ytPlayer) bool {
+	if p == nil {
+		return false
+	}
+	if p.StreamingData.HLSManifestURL != "" {
+		return true
+	}
+	for _, f := range append(p.StreamingData.Formats, p.StreamingData.AdaptiveFormats...) {
+		if f.URL != "" && len(f.DRMFamilies) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func youtubeVideo(ctx context.Context, x *Context, id string) (*media.Media, error) {
 	page, err := ytPage(ctx, x, "https://www.youtube.com/watch?v="+id+"&hl=en&has_verified=1&bpctr=9999999999")
 	if err != nil {
@@ -277,23 +361,38 @@ func youtubeVideo(ctx context.Context, x *Context, id string) (*media.Media, err
 	var web ytPlayer
 	jsonAfter(page, &web, "var ytInitialPlayerResponse = ", "ytInitialPlayerResponse = ")
 
-	var p *ytPlayer
-	for attempt := 0; attempt < 3; attempt++ {
-		p, err = ytPlayerAPI(ctx, x, id, visitor)
-		if err != nil {
-			return nil, err
+	var (
+		p       *ytPlayer
+		usedUA  = ytVisionUA
+		lastErr error
+	)
+	for _, prof := range ytClients {
+		cand, cerr := ytPlayerAPI(ctx, x, prof, id, visitor)
+		if cerr != nil {
+			lastErr = cerr
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			continue
 		}
-		if p.PlayabilityStatus.Status == "OK" || p.PlayabilityStatus.Status == "LIVE_STREAM_OFFLINE" {
+		p = cand
+		usedUA = prof.ua
+		if cand.PlayabilityStatus.Status == "OK" && ytHasDirectStreams(cand) {
 			break
 		}
-		if !strings.Contains(p.PlayabilityStatus.Reason, "bot") {
+		if cand.PlayabilityStatus.Status == "LIVE_STREAM_OFFLINE" || cand.VideoDetails.IsUpcoming {
 			break
 		}
-		select { // YouTube's bot check is sometimes a moment's hiccup
-		case <-time.After(time.Duration(attempt+1) * time.Second):
-		case <-ctx.Done():
-			return nil, ctx.Err()
+	}
+	if (p == nil || p.PlayabilityStatus.Status != "OK" || !ytHasDirectStreams(p)) && web.PlayabilityStatus.Status == "OK" && ytHasDirectStreams(&web) {
+		p = &web
+		usedUA = ytWebUA
+	}
+	if p == nil {
+		if lastErr != nil {
+			return nil, lastErr
 		}
+		return nil, fmt.Errorf("YouTube returned no player response")
 	}
 	ps := p.PlayabilityStatus
 	if ps.Status != "OK" {
@@ -322,6 +421,9 @@ func youtubeVideo(ctx context.Context, x *Context, id string) (*media.Media, err
 		IsLive:      vd.IsLive,
 	}
 	m.Duration, _ = strconv.ParseFloat(vd.LengthSeconds, 64)
+	if !m.IsLive && m.Description != "" {
+		m.Chapters = parseDescriptionChapters(m.Description, m.Duration)
+	}
 	if mf := web.Microformat.Renderer; mf.PublishDate != "" || mf.UploadDate != "" {
 		m.Date = parseDate(first(mf.PublishDate, mf.UploadDate))
 	} else if mf := p.Microformat.Renderer; mf.PublishDate != "" {
@@ -336,7 +438,7 @@ func youtubeVideo(ctx context.Context, x *Context, id string) (*media.Media, err
 		m.Thumbnail = strings.SplitN(thumbs[len(thumbs)-1].URL, "?", 2)[0]
 	}
 
-	headers := map[string]string{"User-Agent": ytVisionUA, "Origin": "https://www.youtube.com", "Referer": "https://www.youtube.com/"}
+	headers := map[string]string{"User-Agent": usedUA, "Origin": "https://www.youtube.com", "Referer": "https://www.youtube.com/"}
 	sd := p.StreamingData
 	if m.IsLive && sd.HLSManifestURL != "" {
 		fs, _, err := HLSFormats(ctx, x.Client, sd.HLSManifestURL, headers)
@@ -494,6 +596,9 @@ func youtubeList(ctx context.Context, x *Context, pageURL string) (*media.Media,
 	seen := map[string]bool{}
 	tokens := ytCollect(data, m, seen)
 	for page := 0; len(tokens) > 0 && page < 200; page++ {
+		if x.MaxItems > 0 && len(m.Entries) >= x.MaxItems {
+			break
+		}
 		tok := tokens[0]
 		cont, err := ytBrowse(ctx, x, lc, tok)
 		if err != nil {
@@ -688,4 +793,51 @@ func clockSeconds(s string) float64 {
 		total = total*60 + n
 	}
 	return total
+}
+
+var reYTChapter = regexp.MustCompile(`^\s*(?:[\(\[]?((?:\d{1,2}:)?\d{1,2}:\d{2})[\)\]]?)\s*[-–—:|]?\s*(.+?)\s*$`)
+
+// parseDescriptionChapters extracts YouTube-style chapters ("0:00 Intro") from a description.
+func parseDescriptionChapters(desc string, duration float64) []media.Chapter {
+	type mark struct {
+		t     float64
+		title string
+	}
+	var marks []mark
+	for _, line := range strings.Split(strings.ReplaceAll(desc, "\r\n", "\n"), "\n") {
+		m := reYTChapter.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		t := clockSeconds(m[1])
+		title := strings.TrimSpace(m[2])
+		if title == "" {
+			continue
+		}
+		if duration > 0 && t >= duration {
+			continue
+		}
+		if len(marks) > 0 && t <= marks[len(marks)-1].t {
+			continue
+		}
+		marks = append(marks, mark{t: t, title: title})
+	}
+	if len(marks) < 2 || marks[0].t > 5 {
+		return nil
+	}
+	chapters := make([]media.Chapter, 0, len(marks))
+	for i, mk := range marks {
+		end := duration
+		if i+1 < len(marks) {
+			end = marks[i+1].t
+		}
+		if end <= mk.t {
+			continue
+		}
+		chapters = append(chapters, media.Chapter{Start: mk.t, End: end, Title: mk.title})
+	}
+	if len(chapters) < 2 {
+		return nil
+	}
+	return chapters
 }

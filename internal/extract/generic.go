@@ -24,7 +24,7 @@ var (
 	reVideoTag = regexp.MustCompile(`(?is)<(?:video|audio|source)\b[^>]*>`)
 	reTrackTag = regexp.MustCompile(`(?is)<track\b[^>]*>`)
 	reLDJSON   = regexp.MustCompile(`(?is)<script[^>]+application/ld\+json[^>]*>(.*?)</script>`)
-	reMediaURL = regexp.MustCompile(`(?i)(?:https?:)?//[^\s"'<>\\()]+?\.(?:m3u8|mp4|webm|m4a|mp3|mov)(?:\?[^\s"'<>\\()]*)?`)
+	reMediaURL = regexp.MustCompile(`(?i)(?:https?:)?//[^\s"'<>\\()]+?\.(?:m3u8|mpd|mp4|webm|m4a|mp3|mov)(?:\?[^\s"'<>\\()]*)?`)
 	reHeight   = regexp.MustCompile(`(?i)(?:^|[^0-9])(2160|1440|1080|720|540|480|360|240|144)p?(?:[^0-9]|$)`)
 )
 
@@ -44,7 +44,7 @@ func Generic(ctx context.Context, x *Context, u *url.URL) (*media.Media, error) 
 		return nil, err
 	}
 	ct, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if strings.HasPrefix(ct, "video/") || strings.HasPrefix(ct, "audio/") || strings.Contains(ct, "mpegurl") {
+	if strings.HasPrefix(ct, "video/") || strings.HasPrefix(ct, "audio/") || strings.Contains(ct, "mpegurl") || strings.Contains(ct, "dash+xml") {
 		return Direct(ctx, x, resp.Request.URL, "")
 	}
 	page := resp.Request.URL
@@ -84,9 +84,15 @@ func Generic(ctx context.Context, x *Context, u *url.URL) (*media.Media, error) 
 
 	var cands []string
 	add := func(s string) {
-		s = strings.TrimSpace(strings.ReplaceAll(s, `\/`, "/"))
-		s = strings.ReplaceAll(s, `/`, "/")
-		s = strings.ReplaceAll(s, `&`, "&")
+		s = strings.NewReplacer(
+			`\/`, "/",
+			`\u002F`, "/",
+			`\u002f`, "/",
+			`\u0026`, "&",
+			`\u003d`, "=",
+			`\u003D`, "=",
+			"&amp;", "&",
+		).Replace(strings.TrimSpace(s))
 		if s == "" || strings.HasPrefix(s, "blob:") || strings.HasPrefix(s, "data:") {
 			return
 		}
@@ -151,7 +157,15 @@ func Generic(ctx context.Context, x *Context, u *url.URL) (*media.Media, error) 
 		}
 	}
 	if len(cands) == 0 {
-		unescaped := strings.NewReplacer(`\/`, "/", `/`, "/", `/`, "/", `&`, "&", "&amp;", "&").Replace(text)
+		unescaped := strings.NewReplacer(
+			`\/`, "/",
+			`\u002F`, "/",
+			`\u002f`, "/",
+			`\u0026`, "&",
+			`\u003d`, "=",
+			`\u003D`, "=",
+			"&amp;", "&",
+		).Replace(text)
 		for _, s := range reMediaURL.FindAllString(unescaped, 40) {
 			add(s)
 		}
@@ -175,6 +189,18 @@ func Generic(ctx context.Context, x *Context, u *url.URL) (*media.Media, error) 
 			m.IsLive = m.IsLive || live
 			continue
 		}
+		if strings.HasSuffix(strings.ToLower(cu.Path), ".mpd") {
+			fs, dur, live, err := DASHExtract(ctx, x.Client, c, headers)
+			if err != nil {
+				continue
+			}
+			m.Formats = append(m.Formats, fs...)
+			if m.Duration == 0 && dur > 0 {
+				m.Duration = dur
+			}
+			m.IsLive = m.IsLive || live
+			continue
+		}
 		size, ct, err := probe(ctx, x.Client, c, headers)
 		if err != nil || strings.HasPrefix(ct, "text/") || strings.HasPrefix(ct, "image/") {
 			continue
@@ -183,6 +209,16 @@ func Generic(ctx context.Context, x *Context, u *url.URL) (*media.Media, error) 
 			if fs, subs, live, err := HLSExtract(ctx, x.Client, c, headers); err == nil {
 				m.Formats = append(m.Formats, fs...)
 				m.Subtitles = append(m.Subtitles, subs...)
+				m.IsLive = m.IsLive || live
+			}
+			continue
+		}
+		if strings.Contains(ct, "dash+xml") {
+			if fs, dur, live, err := DASHExtract(ctx, x.Client, c, headers); err == nil {
+				m.Formats = append(m.Formats, fs...)
+				if m.Duration == 0 && dur > 0 {
+					m.Duration = dur
+				}
 				m.IsLive = m.IsLive || live
 			}
 			continue

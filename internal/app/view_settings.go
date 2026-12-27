@@ -2,13 +2,16 @@ package app
 
 import (
 	"fmt"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 
 	"downit/internal/config"
 	"downit/internal/ff"
+	"downit/internal/netx"
 )
 
 func pageTitle(c *ui.Context, title, subtitle string) {
@@ -114,6 +117,7 @@ func (a *App) settingsView(c *ui.Context) {
 				sw("date", "Date files when they were published", "Set each file's modified time to its publish date.", &s.DateFiles),
 				sel("sp", "Sponsors in YouTube videos", "SponsorBlock segments can be kept, marked as chapters, or cut out.", &s.Sponsors, []string{"keep", "mark", "remove"}, 120),
 				inp("subs", "Subtitles", "Languages to download, e.g. en,de or all.", "none", &s.Subs, 180),
+				sel("subfmt", "Subtitle format", "Format for saved subtitle files.", &s.SubFormat, []string{"srt", "vtt"}, 120),
 				sw("esubs", "Put subtitles inside videos", "Embed subtitle tracks into the video instead of saving separate files.", &s.EmbedSubs),
 			)
 
@@ -137,8 +141,42 @@ func (a *App) settingsView(c *ui.Context) {
 						}
 					})
 				},
-				inp("rate", "Speed limit", "Bandwidth cap across downloads, e.g. 2M or 500K.", "none", &s.Rate, 160),
-				inp("proxy", "Proxy", "Leave empty for the system proxy, e.g. socks5://127.0.0.1:1080.", "system proxy", &s.Proxy, 210),
+				func() {
+					desc := "Bandwidth cap across downloads, e.g. 2M or 500K."
+					if a.rateErr != "" {
+						desc = a.rateErr
+					}
+					row("Speed limit", desc, func() {
+						if ui.TextInput(c.Key("rate"), &s.Rate).Placeholder("none").Label("Speed limit").Width(160).Changed() {
+							if _, err := netx.ParseRate(s.Rate); err != nil {
+								a.rateErr = err.Error()
+							} else {
+								a.rateErr = ""
+								changed = true
+							}
+						}
+					})
+				},
+				func() {
+					desc := "Leave empty for the system proxy, e.g. socks5://127.0.0.1:1080."
+					if a.proxyErr != "" {
+						desc = a.proxyErr
+					}
+					row("Proxy", desc, func() {
+						if ui.TextInput(c.Key("proxy"), &s.Proxy).Placeholder("system proxy").Label("Proxy").Width(210).Changed() {
+							p := strings.TrimSpace(s.Proxy)
+							if p == "" {
+								a.proxyErr = ""
+								changed = true
+							} else if pu, err := url.Parse(p); err != nil || pu.Host == "" {
+								a.proxyErr = "Use a URL like socks5://127.0.0.1:1080"
+							} else {
+								a.proxyErr = ""
+								changed = true
+							}
+						}
+					})
+				},
 				sw("bc", "Use sign-ins from the built-in browser", "Share cookies from sites you sign into in the Browser tab.", &s.BrowserCookies),
 				func() {
 					desc := "No cookie file"

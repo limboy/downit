@@ -21,8 +21,10 @@ type Format struct {
 	ABR      float64           `json:"abr,omitempty"`
 	Size     int64             `json:"size,omitempty"`
 	URL      string            `json:"-"`
-	Protocol string            `json:"protocol"` // https | m3u8
+	Protocol string            `json:"protocol"` // https | m3u8 | mpd
 	Headers  map[string]string `json:"-"`
+	Segments []string          `json:"-"` // pre-resolved segment URLs for DASH (mpd)
+	InitURL  string            `json:"-"` // initialization segment URL for DASH (mpd)
 	Note     string            `json:"note,omitempty"`
 	Lang     string            `json:"lang,omitempty"`
 }
@@ -55,6 +57,13 @@ type Subtitle struct {
 	Auto bool   `json:"auto,omitempty"`
 }
 
+// Chapter is a titled timestamp range in a video.
+type Chapter struct {
+	Start float64 `json:"start"`
+	End   float64 `json:"end"`
+	Title string  `json:"title"`
+}
+
 // Entry is one item of a playlist, to be extracted on its own.
 type Entry struct {
 	URL      string  `json:"url"`
@@ -77,6 +86,7 @@ type Media struct {
 	IsLive      bool              `json:"live,omitempty"`
 	Formats     []Format          `json:"formats,omitempty"`
 	Subtitles   []Subtitle        `json:"subtitles,omitempty"`
+	Chapters    []Chapter         `json:"chapters,omitempty"`
 	Headers     map[string]string `json:"-"`
 	Extractor   string            `json:"extractor"`
 
@@ -316,5 +326,5 @@ func Codecs(list string) (v, a string) {
 var AudioExts = map[string]bool{"mp3": true, "m4a": true, "aac": true, "ogg": true, "oga": true, "opus": true, "flac": true, "wav": true, "weba": true}
 
 // MediaExts are file extensions a link can point at directly.
-var MediaExts = map[string]bool{"mp4": true, "m4v": true, "mov": true, "webm": true, "mkv": true, "ogv": true, "ts": true, "m3u8": true, "flv": true, "avi": true,
+var MediaExts = map[string]bool{"mp4": true, "m4v": true, "mov": true, "webm": true, "mkv": true, "ogv": true, "ts": true, "m3u8": true, "mpd": true, "flv": true, "avi": true,
 	"mp3": true, "m4a": true, "aac": true, "ogg": true, "oga": true, "opus": true, "flac": true, "wav": true, "weba": true}

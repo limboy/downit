@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"downit/internal/config"
 	"downit/internal/core"
@@ -86,6 +87,17 @@ func (s *Server) send(r response) {
 	s.wmu.Unlock()
 }
 
+func (s *Server) sendNotification(method string, params any) {
+	b, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  method,
+		"params":  params,
+	})
+	s.wmu.Lock()
+	s.out.Write(append(b, '\n'))
+	s.wmu.Unlock()
+}
+
 func (s *Server) handle(ctx context.Context, req request) {
 	isCall := len(req.ID) > 0 && string(req.ID) != "null"
 	reply := func(result any, err *rpcError) {
@@ -130,6 +142,9 @@ func (s *Server) handle(ctx context.Context, req request) {
 		var p struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
+			Meta      struct {
+				ProgressToken any `json:"progressToken"`
+			} `json:"_meta"`
 		}
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			reply(nil, &rpcError{-32602, "invalid params"})
@@ -145,7 +160,24 @@ func (s *Server) handle(ctx context.Context, req request) {
 			delete(s.cancels, string(req.ID))
 			s.cmu.Unlock()
 		}()
-		text, err := call(cctx, p.Name, p.Arguments)
+		var onProgress func(done, total float64, msg string)
+		if p.Meta.ProgressToken != nil {
+			tok := p.Meta.ProgressToken
+			onProgress = func(done, total float64, msg string) {
+				params := map[string]any{
+					"progressToken": tok,
+					"progress":      done,
+				}
+				if total > 0 {
+					params["total"] = total
+				}
+				if msg != "" {
+					params["message"] = msg
+				}
+				s.sendNotification("notifications/progress", params)
+			}
+		}
+		text, err := call(cctx, p.Name, p.Arguments, onProgress)
 		if err != nil {
 			if _, unknown := err.(unknownTool); unknown {
 				reply(nil, &rpcError{-32602, err.Error()})
@@ -224,16 +256,50 @@ type args struct {
 	Subscription any    `json:"subscription"`
 }
 
-func runner(o core.Options) (*core.Runner, *ui.Collector, error) {
+type progressCollector struct {
+	ui.Collector
+	mu    sync.Mutex
+	last  time.Time
+	onPrg func(done, total float64, msg string)
+}
+
+func (pc *progressCollector) Emit(e ui.Event) {
+	pc.Collector.Emit(e)
+	if pc.onPrg == nil {
+		return
+	}
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	switch e.Kind {
+	case "progress":
+		if time.Since(pc.last) < time.Second {
+			return
+		}
+		pc.last = time.Now()
+		if e.Fraction >= 0 {
+			pc.onPrg(e.Fraction*100, 100, fmt.Sprintf("Downloading %s", ui.Bytes(e.Downloaded)))
+		} else {
+			pc.onPrg(float64(e.Downloaded), 0, fmt.Sprintf("Downloading %s", ui.Bytes(e.Downloaded)))
+		}
+	case "process":
+		pc.last = time.Now()
+		pc.onPrg(99, 100, e.Stage)
+	case "done":
+		pc.last = time.Now()
+		pc.onPrg(100, 100, "Saved "+e.Title)
+	}
+}
+
+func runner(o core.Options, onProgress func(done, total float64, msg string)) (*core.Runner, *ui.Collector, error) {
 	s, err := config.Load()
 	if err != nil {
 		return nil, nil, err
 	}
 	o.Source, o.NoLive, o.PublicOnly, o.MaxItems = "mcp", true, true, MaxItems
 	o.Output = "" // always the settings folder, whatever an agent asks
-	col := &ui.Collector{}
-	r, err := core.New(s, o, col)
-	return r, col, err
+	pc := &progressCollector{onPrg: onProgress}
+	r, err := core.New(s, o, pc)
+	return r, &pc.Collector, err
 }
 
 func pretty(v any) string {
@@ -241,7 +307,7 @@ func pretty(v any) string {
 	return string(b)
 }
 
-func call(ctx context.Context, name string, raw json.RawMessage) (string, error) {
+func call(ctx context.Context, name string, raw json.RawMessage, onProgress func(done, total float64, msg string)) (string, error) {
 	var a args
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &a); err != nil {
@@ -269,7 +335,7 @@ func call(ctx context.Context, name string, raw json.RawMessage) (string, error)
 		if err := needURL(); err != nil {
 			return "", err
 		}
-		r, col, err := runner(core.Options{Audio: a.Audio, Quality: a.Quality, Items: a.Items, SubLangs: a.Subtitles, SubsOnly: a.SubsOnly})
+		r, col, err := runner(core.Options{Audio: a.Audio, Quality: a.Quality, Items: a.Items, SubLangs: a.Subtitles, SubsOnly: a.SubsOnly}, onProgress)
 		if err != nil {
 			return "", err
 		}
@@ -303,11 +369,11 @@ func call(ctx context.Context, name string, raw json.RawMessage) (string, error)
 		if lang == "" {
 			lang = "en"
 		}
-		r, _, err := runner(core.Options{})
+		r, _, err := runner(core.Options{}, nil)
 		if err != nil {
 			return "", err
 		}
-		m, err := info(ctx, a.URL)
+		m, err := r.Extract(ctx, a.URL)
 		if err != nil {
 			return "", err
 		}
@@ -377,7 +443,7 @@ func call(ctx context.Context, name string, raw json.RawMessage) (string, error)
 		if err := needURL(); err != nil {
 			return "", err
 		}
-		r, _, err := runner(core.Options{})
+		r, _, err := runner(core.Options{}, nil)
 		if err != nil {
 			return "", err
 		}
@@ -408,7 +474,7 @@ func call(ctx context.Context, name string, raw json.RawMessage) (string, error)
 }
 
 func info(ctx context.Context, u string) (*media.Media, error) {
-	r, _, err := runner(core.Options{})
+	r, _, err := runner(core.Options{}, nil)
 	if err != nil {
 		return nil, err
 	}

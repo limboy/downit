@@ -57,7 +57,11 @@ func titleFromText(text, fallback string) string {
 
 // ---- X (Twitter) ------------------------------------------------------------------
 
-var reTweet = regexp.MustCompile(`^/(?:[^/]+|i/web|i)/status(?:es)?/(\d+)`)
+var (
+	reTweet    = regexp.MustCompile(`^/(?:[^/]+|i/web|i)/status(?:es)?/(\d+)`)
+	reXVideoN  = regexp.MustCompile(`/video/(\d+)`)
+	reXResPath = regexp.MustCompile(`/(\d+)x(\d+)/`)
+)
 
 var xSite = Site{
 	Name:  "X",
@@ -94,7 +98,7 @@ var xSite = Site{
 			return nil, fmt.Errorf("this post has no video")
 		}
 		which := 1
-		if m := regexp.MustCompile(`/video/(\d+)`).FindStringSubmatch(u.Path); m != nil {
+		if m := reXVideoN.FindStringSubmatch(u.Path); m != nil {
 			which, _ = strconv.Atoi(m[1])
 		}
 		if which < 1 || which > len(videos) {
@@ -123,7 +127,7 @@ var xSite = Site{
 				}
 			case strings.HasPrefix(va.ContentType, "video/"):
 				f := media.Format{ID: fmt.Sprintf("http-%d", va.Bitrate/1000), Ext: "mp4", URL: va.URL, Protocol: "https", TBR: float64(va.Bitrate) / 1000, VCodec: "avc1", ACodec: "mp4a"}
-				if r := regexp.MustCompile(`/(\d+)x(\d+)/`).FindStringSubmatch(va.URL); r != nil {
+				if r := reXResPath.FindStringSubmatch(va.URL); r != nil {
 					f.Width, _ = strconv.Atoi(r[1])
 					f.Height, _ = strconv.Atoi(r[2])
 				}

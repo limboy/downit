@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"downit/internal/dash"
 	"downit/internal/hls"
 	"downit/internal/media"
 	"downit/internal/netx"
@@ -40,6 +41,14 @@ func Direct(ctx context.Context, x *Context, u *url.URL, title string) (*media.M
 		m.Formats, m.Subtitles, m.IsLive = fs, subs, live
 		return m, nil
 	}
+	if ext == "mpd" {
+		fs, dur, live, err := DASHExtract(ctx, x.Client, u.String(), x.Headers)
+		if err != nil {
+			return nil, err
+		}
+		m.Formats, m.Duration, m.IsLive = fs, dur, live
+		return m, nil
+	}
 	size, ctype, err := probe(ctx, x.Client, u.String(), x.Headers)
 	if err != nil {
 		return nil, err
@@ -50,6 +59,14 @@ func Direct(ctx context.Context, x *Context, u *url.URL, title string) (*media.M
 			return nil, err
 		}
 		m.Formats, m.Subtitles, m.IsLive = fs, subs, live
+		return m, nil
+	}
+	if strings.Contains(ctype, "dash+xml") {
+		fs, dur, live, err := DASHExtract(ctx, x.Client, u.String(), x.Headers)
+		if err != nil {
+			return nil, err
+		}
+		m.Formats, m.Duration, m.IsLive = fs, dur, live
 		return m, nil
 	}
 	if ext == "" || !media.MediaExts[ext] {
@@ -119,6 +136,19 @@ func extFromType(ct string) string {
 		return "ts"
 	}
 	return "mp4"
+}
+
+// DASHExtract reads an MPEG-DASH manifest (.mpd) and lists its formats.
+func DASHExtract(ctx context.Context, c *http.Client, u string, headers map[string]string) ([]media.Format, float64, bool, error) {
+	body, resp, err := netx.Get(ctx, c, u, headers, 8<<20)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	final := u
+	if resp != nil && resp.Request != nil {
+		final = resp.Request.URL.String()
+	}
+	return dash.Parse(final, body, headers)
 }
 
 // HLSFormats reads an HLS playlist and lists one format per stream.

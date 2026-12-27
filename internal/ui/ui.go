@@ -107,6 +107,9 @@ func (j *JSON) Emit(e Event) {
 	default:
 		return
 	}
+	if e.Task > 0 {
+		m["task"] = e.Task
+	}
 	if e.URL != "" && m["url"] == nil && e.Kind != "progress" {
 		m["url"] = e.URL
 	}

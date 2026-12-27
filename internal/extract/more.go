@@ -39,7 +39,8 @@ var soundcloudSite = Site{
 var (
 	scClientID struct {
 		sync.Mutex
-		id string
+		id    string
+		until time.Time
 	}
 	reSCAsset    = regexp.MustCompile(`https://a-v2\.sndcdn\.com/assets/[^"]+\.js`)
 	reSCClientID = regexp.MustCompile(`client_id\s*[:=]\s*"([0-9A-Za-z]{32})"`)
@@ -49,7 +50,7 @@ var (
 func soundcloudClientID(ctx context.Context, x *Context) (string, error) {
 	scClientID.Lock()
 	defer scClientID.Unlock()
-	if scClientID.id != "" {
+	if scClientID.id != "" && time.Now().Before(scClientID.until) {
 		return scClientID.id, nil
 	}
 	page, _, err := netx.Get(ctx, x.Client, "https://soundcloud.com/", nil, 4<<20)
@@ -64,10 +65,20 @@ func soundcloudClientID(ctx context.Context, x *Context) (string, error) {
 		}
 		if m := reSCClientID.FindSubmatch(js); m != nil {
 			scClientID.id = string(m[1])
+			scClientID.until = time.Now().Add(2 * time.Hour)
 			return scClientID.id, nil
 		}
 	}
 	return "", fmt.Errorf("couldn't find SoundCloud's client ID")
+}
+
+func invalidateSoundCloudClientID(stale string) {
+	scClientID.Lock()
+	if scClientID.id == stale {
+		scClientID.id = ""
+		scClientID.until = time.Time{}
+	}
+	scClientID.Unlock()
 }
 
 type scTrack struct {
@@ -107,24 +118,34 @@ type scTrack struct {
 }
 
 func scAPI(ctx context.Context, x *Context, path string, q url.Values, v any) error {
-	id, err := soundcloudClientID(ctx, x)
-	if err != nil {
+	for attempt := 0; attempt < 2; attempt++ {
+		id, err := soundcloudClientID(ctx, x)
+		if err != nil {
+			return err
+		}
+		qp := url.Values{}
+		for k, vals := range q {
+			qp[k] = append([]string(nil), vals...)
+		}
+		qp.Set("client_id", id)
+		u := path
+		if !strings.HasPrefix(u, "https://") {
+			u = "https://api-v2.soundcloud.com" + path
+		}
+		if strings.Contains(u, "?") {
+			u += "&" + qp.Encode()
+		} else {
+			u += "?" + qp.Encode()
+		}
+		err = getJSON(ctx, x, u, v)
+		var se *netx.StatusError
+		if attempt == 0 && asStatusErr(err, &se) && (se.Code == 401 || se.Code == 403) {
+			invalidateSoundCloudClientID(id)
+			continue
+		}
 		return err
 	}
-	if q == nil {
-		q = url.Values{}
-	}
-	q.Set("client_id", id)
-	u := path
-	if !strings.HasPrefix(u, "https://") {
-		u = "https://api-v2.soundcloud.com" + path
-	}
-	if strings.Contains(u, "?") {
-		u += "&" + q.Encode()
-	} else {
-		u += "?" + q.Encode()
-	}
-	return getJSON(ctx, x, u, v)
+	return nil
 }
 
 func extractSoundCloud(ctx context.Context, x *Context, u *url.URL) (*media.Media, error) {
@@ -303,7 +324,9 @@ var dailymotionSite = Site{
 				Message string `json:"message"`
 			} `json:"error"`
 		}
-		_ = getJSON(ctx, x, "https://www.dailymotion.com/player/metadata/video/"+id+"?app=com.dailymotion.neon", &d)
+		if err := getJSON(ctx, x, "https://www.dailymotion.com/player/metadata/video/"+id+"?app=com.dailymotion.neon", &d); err != nil {
+			return nil, err
+		}
 		if d.Error != nil {
 			return nil, fmt.Errorf("Dailymotion: %s", first(d.Error.Title, d.Error.Message))
 		}
@@ -403,7 +426,10 @@ var odyseeSite = Site{
 	Name:  "Odysee",
 	Reads: "videos",
 	Match: func(u *url.URL) bool {
-		return strings.TrimPrefix(u.Hostname(), "www.") == "odysee.com" && strings.Count(strings.Trim(u.Path, "/"), "/") <= 1 && strings.Contains(u.Path, ":") || strings.HasPrefix(u.Path, "/$/embed/")
+		if strings.TrimPrefix(u.Hostname(), "www.") != "odysee.com" {
+			return false
+		}
+		return (strings.Count(strings.Trim(u.Path, "/"), "/") <= 1 && strings.Contains(u.Path, ":")) || strings.HasPrefix(u.Path, "/$/embed/")
 	},
 	Extract: func(ctx context.Context, x *Context, u *url.URL) (*media.Media, error) {
 		p, _ := url.PathUnescape(strings.TrimPrefix(strings.Trim(u.Path, "/"), "$/embed/"))

@@ -138,3 +138,13 @@ func TestDownloadSubsOnly(t *testing.T) {
 		t.Fatalf("unexpected file contents: %q", string(data))
 	}
 }
+
+func TestSafeSubLangPreventsPathTraversal(t *testing.T) {
+	got := safeSubLang("../../etc/passwd")
+	if strings.Contains(got, "/") || strings.Contains(got, "..") {
+		t.Fatalf("unsafe lang escaped: %q", got)
+	}
+	if got := safeSubLang("zh-Hans"); got != "zh-Hans" {
+		t.Fatalf("valid lang mangled: %q", got)
+	}
+}

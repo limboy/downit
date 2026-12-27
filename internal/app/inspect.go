@@ -317,7 +317,7 @@ func (a *App) inspectPlaylistBody(c *ui.Context, med *media.Media) {
 				a.inspect.audioIdx = 1
 			}
 		}).Disabled(a.inspect.subsOnly)
-		ui.Checkbox(c.Key("insp-subsonly"), &a.inspect.subsOnly, "Subtitles only (.srt)")
+		ui.Checkbox(c.Key("insp-subsonly"), &a.inspect.subsOnly, "Subtitles only (."+a.subFormat()+")")
 		ui.Row(c).Grow(1)
 		if ui.Button(c.Key("insp-cancel2"), "Cancel").Clicked() {
 			a.closeInspect()
@@ -336,7 +336,7 @@ func (a *App) inspectPlaylistBody(c *ui.Context, med *media.Media) {
 				Quality:   a.inspect.quality,
 				Items:     strings.Join(idxs, ","),
 				SubLangs:  strings.TrimSpace(a.inspect.subs),
-				SubFormat: "srt",
+				SubFormat: a.subFormat(),
 				SubFiles:  a.inspect.subFiles,
 				Source:    "app",
 			}
@@ -393,7 +393,7 @@ func (a *App) inspectSingleBody(c *ui.Context, med *media.Media) {
 			}
 		}
 		if len(med.Subtitles) > 0 || a.inspect.subsOnly {
-			ui.Field(c, "Subtitles (.srt)", func() {
+			ui.Field(c, "Subtitles (."+a.subFormat()+")", func() {
 				ui.Column(c).Gap(6).Children(func() {
 					ui.TextInput(c.Key("insp-subs"), &a.inspect.subs).Placeholder("e.g. en,de, all, or auto")
 					tracks := uniqueSubTracks(med.Subtitles)
@@ -494,7 +494,7 @@ func (a *App) inspectSingleBody(c *ui.Context, med *media.Media) {
 				Formats:   fid,
 				Section:   strings.TrimSpace(a.inspect.section),
 				SubLangs:  strings.TrimSpace(a.inspect.subs),
-				SubFormat: "srt",
+				SubFormat: a.subFormat(),
 				SubFiles:  a.inspect.subFiles,
 				Source:    "app",
 			}

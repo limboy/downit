@@ -107,7 +107,12 @@ func (r *Runner) CheckSubscription(ctx context.Context, sub store.Subscription) 
 			return cr
 		}
 	}
-	m, err := extract.Extract(ctx, r.X, sub.URL)
+	ex := *r.X
+	if len(sub.Seen) > 0 && (ex.MaxItems == 0 || ex.MaxItems > 200) {
+		// Subscriptions with existing history don't need to paginate thousands of old videos.
+		ex.MaxItems = 200
+	}
+	m, err := extract.Extract(ctx, &ex, sub.URL)
 	if err != nil {
 		cr.Err = err
 		return cr

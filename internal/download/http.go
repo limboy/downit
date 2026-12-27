@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -78,12 +79,22 @@ func (j *Job) request(ctx context.Context, u string, rng string) (*http.Response
 }
 
 type state struct {
-	Size  int64  `json:"size"`
-	Chunk int64  `json:"chunk"`
-	Done  []bool `json:"done"`
+	Size         int64  `json:"size"`
+	Chunk        int64  `json:"chunk"`
+	ETag         string `json:"etag,omitempty"`
+	LastModified string `json:"lastModified,omitempty"`
+	Done         []bool `json:"done"`
 }
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
+
+func writeAtomic(path string, data []byte) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
 
 // retry runs fn with backoff unless the error is permanent or ctx ends.
 func retry(ctx context.Context, attempts int, fn func() error) error {
@@ -96,9 +107,11 @@ func retry(ctx context.Context, attempts int, fn func() error) error {
 			return err
 		}
 		d := time.Duration(1<<i) * 500 * time.Millisecond
+		t := time.NewTimer(d)
 		select {
-		case <-time.After(d):
+		case <-t.C:
 		case <-ctx.Done():
+			t.Stop()
 			return ctx.Err()
 		}
 	}
@@ -114,15 +127,21 @@ func HTTP(ctx context.Context, j *Job) error {
 	part := j.Dest + ".part"
 	statePath := part + ".json"
 
-	var size int64
-	ranged := false
+	var (
+		size     int64
+		ranged   bool
+		etag     string
+		lastMod  string
+		fullResp *http.Response
+	)
 	err := retry(ctx, 4, func() error {
 		resp, err := j.request(ctx, j.URL, "bytes=0-0")
 		if err != nil {
 			return err
 		}
-		resp.Body.Close()
 		size, ranged = resp.ContentLength, false
+		etag = resp.Header.Get("ETag")
+		lastMod = resp.Header.Get("Last-Modified")
 		if resp.StatusCode == 206 {
 			cr := resp.Header.Get("Content-Range")
 			if i := strings.LastIndexByte(cr, '/'); i >= 0 {
@@ -130,13 +149,31 @@ func HTTP(ctx context.Context, j *Job) error {
 					size, ranged = n, true
 				}
 			}
+			resp.Body.Close()
+			return nil
 		}
+		// Server ignored Range and sent the full response: reuse this stream directly.
+		if resp.StatusCode == 200 {
+			fullResp = resp
+			return nil
+		}
+		resp.Body.Close()
 		return nil
 	})
 	if err != nil {
 		return err
 	}
 	if !ranged || size <= 0 {
+		if fullResp != nil {
+			if err := checkDiskSpace(filepath.Dir(j.Dest), fullResp.ContentLength); err != nil {
+				fullResp.Body.Close()
+				return err
+			}
+			err := streamResp(ctx, j, fullResp, part)
+			if err == nil || ctx.Err() != nil || netx.Permanent(err) {
+				return err
+			}
+		}
 		return single(ctx, j, part)
 	}
 	j.Progress.Total.Store(size)
@@ -144,11 +181,16 @@ func HTTP(ctx context.Context, j *Job) error {
 	var st *state
 	if b, err := os.ReadFile(statePath); err == nil && fileExists(part) {
 		var s state
-		if json.Unmarshal(b, &s) == nil && s.Size == size && s.Chunk > 0 {
+		if json.Unmarshal(b, &s) == nil && s.Size == size && s.Chunk > 0 &&
+			(etag == "" || s.ETag == "" || s.ETag == etag) &&
+			(lastMod == "" || s.LastModified == "" || s.LastModified == lastMod) {
 			st = &s
 		}
 	}
 	if st == nil {
+		if err := checkDiskSpace(filepath.Dir(j.Dest), size); err != nil {
+			return err
+		}
 		chunk := size / int64(j.Conns*4)
 		const lo, hi = 1 << 20, 8 << 20 // big ranges get throttled by some CDNs
 		if chunk < lo {
@@ -158,16 +200,20 @@ func HTTP(ctx context.Context, j *Job) error {
 			chunk = hi
 		}
 		n := (size + chunk - 1) / chunk
-		st = &state{Size: size, Chunk: chunk, Done: make([]bool, n)}
+		st = &state{Size: size, Chunk: chunk, ETag: etag, LastModified: lastMod, Done: make([]bool, n)}
 		f, err := os.Create(part)
 		if err != nil {
 			return err
 		}
 		if err := f.Truncate(size); err != nil {
 			f.Close()
+			os.Remove(part)
 			return err
 		}
 		f.Close()
+		if b, err := json.Marshal(st); err == nil {
+			_ = writeAtomic(statePath, b)
+		}
 	}
 	f, err := os.OpenFile(part, os.O_RDWR, 0o644)
 	if err != nil {
@@ -201,7 +247,7 @@ func HTTP(ctx context.Context, j *Job) error {
 		defer smu.Unlock()
 		st.Done[i] = true
 		if b, err := json.Marshal(st); err == nil {
-			_ = os.WriteFile(statePath, b, 0o644)
+			_ = writeAtomic(statePath, b)
 		}
 	}
 
@@ -294,34 +340,42 @@ func fetchRange(ctx context.Context, j *Job, f *os.File, start, end int64) error
 	return err
 }
 
+func streamResp(ctx context.Context, j *Job, resp *http.Response, part string) error {
+	defer resp.Body.Close()
+	j.Progress.Downloaded.Store(0)
+	if resp.ContentLength > 0 {
+		j.Progress.Total.Store(resp.ContentLength)
+	}
+	f, err := os.Create(part)
+	if err != nil {
+		return err
+	}
+	c := &counter{w: f, p: j.Progress}
+	_, err = io.Copy(c, j.Limiter.Reader(ctx, resp.Body))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil && resp.ContentLength > 0 && c.n != resp.ContentLength {
+		err = io.ErrUnexpectedEOF
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(part, j.Dest)
+}
+
 // single streams a file whose server doesn't take byte ranges.
 func single(ctx context.Context, j *Job, part string) error {
 	return retry(ctx, 4, func() error {
-		j.Progress.Downloaded.Store(0)
 		resp, err := j.request(ctx, j.URL, "")
 		if err != nil {
 			return err
 		}
-		defer resp.Body.Close()
-		if resp.ContentLength > 0 {
-			j.Progress.Total.Store(resp.ContentLength)
-		}
-		f, err := os.Create(part)
-		if err != nil {
+		if err := checkDiskSpace(filepath.Dir(j.Dest), resp.ContentLength); err != nil {
+			resp.Body.Close()
 			return err
 		}
-		c := &counter{w: f, p: j.Progress}
-		_, err = io.Copy(c, j.Limiter.Reader(ctx, resp.Body))
-		if cerr := f.Close(); err == nil {
-			err = cerr
-		}
-		if err == nil && resp.ContentLength > 0 && c.n != resp.ContentLength {
-			err = io.ErrUnexpectedEOF
-		}
-		if err != nil {
-			return err
-		}
-		return os.Rename(part, j.Dest)
+		return streamResp(ctx, j, resp, part)
 	})
 }
 

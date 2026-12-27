@@ -19,6 +19,7 @@ type flagDef struct {
 	help        string
 	isBool      bool
 	s           *string
+	ss          *[]string
 	b           *bool
 	set         bool
 }
@@ -41,6 +42,12 @@ func (f *flags) str(short, long, metavar, help string) *string {
 	s := new(string)
 	f.add(&flagDef{short: short, long: long, metavar: metavar, help: help, s: s})
 	return s
+}
+
+func (f *flags) strSlice(short, long, metavar, help string) *[]string {
+	ss := new([]string)
+	f.add(&flagDef{short: short, long: long, metavar: metavar, help: help, ss: ss})
+	return ss
 }
 
 func (f *flags) boolean(short, long, help string) *bool {
@@ -80,7 +87,12 @@ func (f *flags) parse(args []string) error {
 					i++
 					rest = args[i]
 				}
-				*d.s, d.set = rest, true
+				if d.ss != nil {
+					*d.ss = append(*d.ss, rest)
+				} else {
+					*d.s = rest
+				}
+				d.set = true
 				break
 			}
 			continue
@@ -112,7 +124,11 @@ func (f *flags) parse(args []string) error {
 			i++
 			val = args[i]
 		}
-		*d.s = val
+		if d.ss != nil {
+			*d.ss = append(*d.ss, val)
+		} else {
+			*d.s = val
+		}
 	}
 	return nil
 }

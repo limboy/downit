@@ -44,27 +44,18 @@ type Subscription struct {
 
 var mu sync.Mutex
 
-// lock serialises writers across processes with a lock file.
-func lock(name string) func() {
+// lock serialises writers across processes with an OS file lock.
+func lock(name string) (func(), error) {
 	mu.Lock()
-	path := config.File(name + ".lock")
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-		if err == nil {
-			f.Close()
-			break
-		}
-		if fi, err := os.Stat(path); err == nil && time.Since(fi.ModTime()) > 30*time.Second {
-			os.Remove(path)
-			continue
-		}
-		if time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
+	release, err := flock(name)
+	if err != nil {
+		mu.Unlock()
+		return nil, err
 	}
-	return func() { os.Remove(path); mu.Unlock() }
+	return func() {
+		release()
+		mu.Unlock()
+	}, nil
 }
 
 func read(name string, v any) error {
@@ -87,7 +78,10 @@ func Downloads() ([]Download, error) {
 
 // AddDownload appends to the library.
 func AddDownload(d Download) error {
-	unlock := lock("library")
+	unlock, err := lock("library")
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	var all []Download
 	if err := read("library.json", &all); err != nil {
@@ -107,7 +101,10 @@ func TouchDownload(path, title, thumb string) error {
 	if path == "" {
 		return nil
 	}
-	unlock := lock("library")
+	unlock, err := lock("library")
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	var all []Download
 	if err := read("library.json", &all); err != nil {
@@ -131,7 +128,10 @@ func TouchDownload(path, title, thumb string) error {
 // ClearDownloads removes entries from the list; files stay. With onlyFailed
 // it removes just the failures.
 func ClearDownloads(onlyFailed bool) (int, error) {
-	unlock := lock("library")
+	unlock, err := lock("library")
+	if err != nil {
+		return 0, err
+	}
 	defer unlock()
 	var all []Download
 	if err := read("library.json", &all); err != nil {
@@ -149,7 +149,10 @@ func ClearDownloads(onlyFailed bool) (int, error) {
 
 // RemoveWhere removes the library entries fn picks; files stay.
 func RemoveWhere(fn func(Download) bool) (int, error) {
-	unlock := lock("library")
+	unlock, err := lock("library")
+	if err != nil {
+		return 0, err
+	}
 	defer unlock()
 	var all []Download
 	if err := read("library.json", &all); err != nil {
@@ -194,13 +197,16 @@ func Subscriptions() ([]Subscription, error) {
 
 // UpdateSubscriptions loads, changes and saves subscriptions under the lock.
 func UpdateSubscriptions(fn func([]Subscription) ([]Subscription, error)) error {
-	unlock := lock("subscriptions")
+	unlock, err := lock("subscriptions")
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	var s []Subscription
 	if err := read("subscriptions.json", &s); err != nil {
 		return err
 	}
-	s, err := fn(s)
+	s, err = fn(s)
 	if err != nil {
 		return err
 	}

@@ -29,6 +29,9 @@ func (a *App) view(c *ui.Context) {
 		a.page = "subs"
 	} else if c.Shortcut(ui.Cmd, ui.KeyComma) {
 		a.page = "settings"
+	} else if c.Shortcut(ui.Cmd, ui.KeyF) {
+		a.page = "downloads"
+		a.focusSearch = true
 	} else if c.Shortcut(ui.Cmd, ui.KeyL) {
 		if a.page == "browser" {
 			a.focusAddr = true
@@ -94,7 +97,8 @@ func (a *App) view(c *ui.Context) {
 // ---- downloads ---------------------------------------------------------------------------
 
 func (a *App) visibleItems() []*item {
-	if a.filterMode == 0 {
+	q := strings.ToLower(strings.TrimSpace(a.search))
+	if a.filterMode == 0 && q == "" {
 		return a.items
 	}
 	var out []*item
@@ -110,6 +114,14 @@ func (a *App) visibleItems() []*item {
 			}
 		case 3:
 			if it.status != stFailed && it.status != stStopped {
+				continue
+			}
+		}
+		if q != "" {
+			if !strings.Contains(strings.ToLower(it.title), q) &&
+				!strings.Contains(strings.ToLower(it.site), q) &&
+				!strings.Contains(strings.ToLower(it.url), q) &&
+				!strings.Contains(strings.ToLower(it.path), q) {
 				continue
 			}
 		}
@@ -241,10 +253,16 @@ func (a *App) downloadsView(c *ui.Context) {
 		})
 	}
 
-	// Filter bar when there are downloads.
+	// Filter and search bar when there are downloads.
 	if len(a.items) > 0 {
 		ui.Row(c).Gap(10).Padding(8, 16).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
 			ui.Segmented(c.Key("flt-mode"), &a.filterMode, "All", "Active", "Done", "Failed")
+			ui.Row(c).Grow(1)
+			sf := ui.SearchField(c.Key("flt-search"), &a.search).Placeholder("Search downloads… (⌘F)").Width(220)
+			if a.focusSearch {
+				a.focusSearch = false
+				sf.Focus()
+			}
 		})
 	}
 
@@ -271,6 +289,7 @@ func (a *App) downloadsView(c *ui.Context) {
 					ui.Text(c, "No matching downloads").Bold()
 					if ui.Button(c.Key("flt-reset"), "Clear Filter").Clicked() {
 						a.filterMode = 0
+						a.search = ""
 					}
 				})
 			}
@@ -280,6 +299,12 @@ func (a *App) downloadsView(c *ui.Context) {
 	// Footer: counts and clearing.
 	active := a.activeCount()
 	finished := len(a.items) - active
+	failedCount := 0
+	for _, it := range a.items {
+		if it.status == stFailed {
+			failedCount++
+		}
+	}
 	if len(a.items) > 0 {
 		ui.Row(c).Gap(8).Padding(8, 16).AlignItems(ui.Center).BorderWidth(1, 0, 0, 0).BorderColor(t.Border).Children(func() {
 			noun := "downloads"
@@ -294,6 +319,11 @@ func (a *App) downloadsView(c *ui.Context) {
 			if active > 1 {
 				if ui.Button(c.Key("stop-all"), "Stop All").Clicked() {
 					a.stopAll()
+				}
+			}
+			if failedCount > 0 {
+				if ui.Button(c.Key("retry-failed"), fmt.Sprintf("Retry Failed (%d)", failedCount)).Clicked() {
+					a.retryAllFailed()
 				}
 			}
 			if ui.Button(c.Key("open-folder"), "Open Folder").Clicked() {
@@ -360,7 +390,7 @@ func (a *App) row(c *ui.Context, it *item) {
 	r := ui.Row(c.Key(it.key)).Gap(12).Padding(10, 16).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border)
 	if !it.status.active() {
 		r.ContextMenu(func(m *ui.Menu) {
-			if it.status == stDone && it.path != "" && exists(it.path) {
+			if it.status == stDone && it.path != "" && !it.missing {
 				path := it.path
 				if m.Item("Open").Chosen() {
 					go mygo.Shell.OpenPath(path)
@@ -404,7 +434,7 @@ func (a *App) row(c *ui.Context, it *item) {
 			if m.Item("Remove from List").Chosen() {
 				a.remove(it)
 			}
-			if it.status == stDone && it.path != "" && exists(it.path) {
+			if it.status == stDone && it.path != "" && !it.missing {
 				if m.Item("Delete File…").Chosen() {
 					a.deleteAsk = it
 					a.deleteDlg = true
@@ -465,7 +495,7 @@ func (a *App) row(c *ui.Context, it *item) {
 					a.stop(it)
 				}
 			case it.status == stDone:
-				if it.path != "" && exists(it.path) {
+				if it.path != "" && !it.missing {
 					if a.iconButton(c, "open", icPlay, "Open") {
 						go mygo.Shell.OpenPath(it.path)
 					}
@@ -589,7 +619,7 @@ func (a *App) statusLine(it *item) string {
 		}
 		if it.skipped {
 			add("already downloaded")
-		} else if it.path != "" && !exists(it.path) {
+		} else if it.path != "" && it.missing {
 			add("file moved or deleted")
 		} else if it.path != "" {
 			add(filepath.Base(filepath.Dir(it.path)))

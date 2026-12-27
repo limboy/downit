@@ -217,6 +217,8 @@ func cmdGet(ctx context.Context, discard <-chan struct{}, args []string) int {
 	name := f.str("", "name", "TEMPLATE", "file name: {title} {site} {author} {quality} {date} {id}")
 	cookies := f.str("", "cookies", "FILE", "use this Netscape cookie file (default: settings cookies)")
 	noCookies := f.boolean("", "no-cookies", "use no cookies at all")
+	headers := f.strSlice("H", "header", "K:V", "add an HTTP header (repeatable)")
+	referer := f.str("", "referer", "URL", "send this Referer HTTP header")
 	rate := f.str("", "rate", "2M", "speed limit")
 	proxy := f.str("", "proxy", "URL", "proxy, e.g. socks5://127.0.0.1:1080")
 	force := f.boolean("", "force", "download even if the file already exists")
@@ -242,9 +244,13 @@ func cmdGet(ctx context.Context, discard <-chan struct{}, args []string) int {
 			return exitCode(ctx, usageErr("%q is not a link", u))
 		}
 	}
+	hdrs, err := parseHeaders(*headers, *referer)
+	if err != nil {
+		return exitCode(ctx, usageErr("%v", err))
+	}
 	o = core.Options{Output: *output, Audio: *audio, Quality: *quality, Formats: *format, To: *to, Items: *items, Section: *section,
 		SubLangs: *subs, SubsOnly: *subsOnly, SubFiles: *subFiles, SubFormat: *subFormat, SponsorsRemove: *sRemove, SponsorsMark: *sMark, Name: *name, CookieFile: *cookies, NoCookies: *noCookies,
-		Rate: *rate, Proxy: *proxy, Force: *force, MediaServer: *ms, Source: "cli"}
+		Rate: *rate, Proxy: *proxy, Force: *force, MediaServer: *ms, Headers: hdrs, Source: "cli"}
 	s, err := config.Load()
 	if err != nil {
 		return exitCode(ctx, err)
@@ -268,6 +274,25 @@ func cmdGet(ctx context.Context, discard <-chan struct{}, args []string) int {
 		code = exitStopped
 	}
 	return code
+}
+
+func parseHeaders(raw []string, referer string) (map[string]string, error) {
+	if len(raw) == 0 && strings.TrimSpace(referer) == "" {
+		return nil, nil
+	}
+	out := map[string]string{}
+	for _, h := range raw {
+		k, v, ok := strings.Cut(h, ":")
+		k = strings.TrimSpace(k)
+		if !ok || k == "" {
+			return nil, fmt.Errorf("--header %q: use Name: Value", h)
+		}
+		out[k] = strings.TrimSpace(v)
+	}
+	if r := strings.TrimSpace(referer); r != "" {
+		out["Referer"] = r
+	}
+	return out, nil
 }
 
 func readLinks(name string) ([]string, error) {

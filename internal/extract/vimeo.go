@@ -62,19 +62,36 @@ func vimeoToken(ctx context.Context, x *Context) (string, error) {
 	return r.Token, nil
 }
 
+func invalidateVimeoToken(stale string) {
+	vimeoJWT.Lock()
+	if vimeoJWT.token == stale {
+		vimeoJWT.token = ""
+		vimeoJWT.until = time.Time{}
+	}
+	vimeoJWT.Unlock()
+}
+
 func vimeoAPI(ctx context.Context, x *Context, path string, v any) error {
-	tok, err := vimeoToken(ctx, x)
-	if err != nil {
-		return err
+	for attempt := 0; attempt < 2; attempt++ {
+		tok, err := vimeoToken(ctx, x)
+		if err != nil {
+			return err
+		}
+		body, _, err := netx.Get(ctx, x.Client, "https://api.vimeo.com"+path, map[string]string{
+			"Authorization": "jwt " + tok,
+			"Accept":        "application/vnd.vimeo.*+json;version=3.4.10",
+		}, 16<<20)
+		if err != nil {
+			var se *netx.StatusError
+			if attempt == 0 && errors.As(err, &se) && se.Code == 401 {
+				invalidateVimeoToken(tok)
+				continue
+			}
+			return err
+		}
+		return json.Unmarshal(body, v)
 	}
-	body, _, err := netx.Get(ctx, x.Client, "https://api.vimeo.com"+path, map[string]string{
-		"Authorization": "jwt " + tok,
-		"Accept":        "application/vnd.vimeo.*+json;version=3.4.10",
-	}, 16<<20)
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(body, v)
+	return nil
 }
 
 type vimeoVideo struct {

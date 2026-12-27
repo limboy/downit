@@ -50,11 +50,13 @@ func (s status) active() bool { return s <= stProcessing }
 // item is one row of the downloads list.
 type item struct {
 	key      int64
+	taskID   int
 	url      string
 	title    string
 	site     string
 	quality  string
 	path     string
+	missing  bool
 	thumbURL string
 	thumb    *ui.Bitmap
 	thumbRef string // page to send as Referer when fetching the cover
@@ -84,6 +86,7 @@ type job struct {
 	id          int64
 	url         string
 	opts        core.Options
+	runner      *core.Runner
 	cancel      context.CancelFunc
 	discard     chan struct{}
 	discardOnce sync.Once
@@ -115,6 +118,7 @@ type App struct {
 	items       []*item // newest first
 	visible     []*item // filtered view of items
 	byTask      map[[2]int64]*item
+	jobs        map[int64]*job
 	list        ui.ListState
 	nextKey     int64
 	jobSeq      atomic.Int64
@@ -126,10 +130,12 @@ type App struct {
 	clipOffer   string
 	lastClip    string
 	quitting    bool
-	filterMode int // 0 all, 1 active, 2 done, 3 failed
+	filterMode  int // 0 all, 1 active, 2 done, 3 failed
+	search      string
 
-	focusLink bool
-	focusAddr bool
+	focusLink   bool
+	focusAddr   bool
+	focusSearch bool
 
 	errModal  *item
 	errOpen   bool
@@ -174,6 +180,8 @@ type App struct {
 	ffErr      string
 
 	cookieErr string
+	rateErr   string
+	proxyErr  string
 	client    *httpClient
 }
 
@@ -195,6 +203,7 @@ func Run(opts LaunchOptions) error {
 		quality:      s.Quality,
 		subLangs:     s.Subs,
 		byTask:       map[[2]int64]*item{},
+		jobs:         map[int64]*job{},
 		thumbs:       map[string]*ui.Bitmap{},
 		streamMeta:   map[string]*streamInfo{},
 		browserURL:   opts.BrowseURL,
@@ -215,6 +224,7 @@ func Run(opts LaunchOptions) error {
 		return i
 	}
 	a.loadLibrary()
+	a.refreshMissingFiles()
 	a.subs, _ = store.Subscriptions()
 	a.refreshFFmpeg()
 	a.client = newHTTPClient()
@@ -238,7 +248,10 @@ func Run(opts LaunchOptions) error {
 			mygo.App.Quit()
 		}
 	})
-	mygo.App.OnDidBecomeActive(func() { a.offerClipboard() })
+	mygo.App.OnDidBecomeActive(func() {
+		a.offerClipboard()
+		a.refreshMissingFiles()
+	})
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
 		if a.quitting || e.SessionEnding || a.activeCount() == 0 {
 			a.stopAll()
@@ -246,7 +259,9 @@ func Run(opts LaunchOptions) error {
 			return
 		}
 		e.PreventDefault()
-		go a.confirmQuit()
+		active := a.activeCount()
+		win := a.win
+		go a.confirmQuit(win, active)
 	})
 	mygo.App.OnQuitCanceled(func() {
 		a.quitting = false
@@ -513,6 +528,52 @@ func (a *App) schedulePeek(raw string) {
 	}()
 }
 
+func (a *App) subFormat() string {
+	if a.settings != nil && a.settings.SubFormat != "" {
+		return a.settings.SubFormat
+	}
+	return "srt"
+}
+
+// refreshMissingFiles checks finished download paths off the UI thread so row()
+// never performs synchronous os.Stat calls on every frame.
+func (a *App) refreshMissingFiles() {
+	type check struct {
+		key  int64
+		path string
+		was  bool
+	}
+	var todo []check
+	for _, it := range a.items {
+		if it.status == stDone && it.path != "" {
+			todo = append(todo, check{key: it.key, path: it.path, was: it.missing})
+		}
+	}
+	if len(todo) == 0 {
+		return
+	}
+	go func() {
+		changed := map[int64]bool{}
+		for _, c := range todo {
+			_, err := os.Stat(c.path)
+			miss := err != nil
+			if miss != c.was {
+				changed[c.key] = miss
+			}
+		}
+		if len(changed) == 0 {
+			return
+		}
+		a.update(func() {
+			for _, it := range a.items {
+				if miss, ok := changed[it.key]; ok {
+					it.missing = miss
+				}
+			}
+		})
+	}()
+}
+
 // download starts every link in text with the options chosen above the list.
 func (a *App) download(text string) int {
 	ls := links(text)
@@ -522,7 +583,7 @@ func (a *App) download(text string) int {
 			SubsOnly:  a.subsOnly,
 			Quality:   a.quality,
 			SubLangs:  strings.TrimSpace(a.subLangs),
-			SubFormat: "srt",
+			SubFormat: a.subFormat(),
 			SubFiles:  a.subFiles,
 			Source:    "app",
 		}
@@ -541,7 +602,7 @@ func (a *App) start(link string, audio bool, quality string, onDone func(core.Re
 		SubsOnly:  a.subsOnly && !audio,
 		Quality:   quality,
 		SubLangs:  strings.TrimSpace(a.subLangs),
-		SubFormat: "srt",
+		SubFormat: a.subFormat(),
 		SubFiles:  a.subFiles,
 		Source:    "app",
 	}
@@ -556,25 +617,43 @@ func (a *App) startWithOptions(link string, opts core.Options, onDone func(core.
 	if opts.Source == "" {
 		opts.Source = "app"
 	}
+	if a.jobs == nil {
+		a.jobs = map[int64]*job{}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	j := &job{id: a.jobSeq.Add(1), url: link, opts: opts, cancel: cancel, discard: make(chan struct{})}
-	it := &item{key: a.newKey(), url: link, title: shortLink(link), status: stLooking, when: time.Now(), job: j, frac: -1}
+	it := &item{key: a.newKey(), taskID: 1, url: link, title: shortLink(link), status: stLooking, when: time.Now(), job: j, frac: -1}
 	a.items = append([]*item{it}, a.items...)
 	a.byTask[[2]int64{j.id, 1}] = it
+	a.jobs[j.id] = j
 	a.syncRuntimeState()
 
 	s := *a.settings // a copy: the window may change settings meanwhile
+	sem := a.sem
 	rep := &reporter{a: a, job: j.id}
-	r, err := core.New(&s, opts, rep)
-	if err != nil {
-		it.status, it.errMsg = stFailed, err.Error()
-		a.syncRuntimeState()
-		return it
-	}
-	r.ShareLimit(a.sem)
-	r.Discard = j.discard
 	go func() {
+		if s.BrowserCookies && s.Cookies == "" && opts.CookieFile == "" && !opts.NoCookies {
+			_, _, _ = syncBrowserCookies()
+		}
+		r, err := core.New(&s, opts, rep)
+		if err != nil {
+			a.update(func() {
+				it.status, it.errMsg = stFailed, err.Error()
+				delete(a.byTask, [2]int64{j.id, 1})
+				delete(a.jobs, j.id)
+				a.syncRuntimeState()
+			})
+			return
+		}
+		r.ShareLimit(sem)
+		r.Discard = j.discard
+		a.update(func() {
+			j.runner = r
+		})
 		results := r.Run(ctx, []string{link})
+		a.update(func() {
+			delete(a.jobs, j.id)
+		})
 		if onDone != nil {
 			for _, res := range results {
 				onDone(res)
@@ -598,7 +677,26 @@ func (a *App) stop(it *item) {
 		it.status = stProcessing
 		it.stage = "Saving recording"
 	}
+	// If this item is one task inside a playlist or subscription batch,
+	// cancel only this task so sibling items keep running.
+	if it.taskID > 0 && it.job.runner != nil {
+		if it.job.runner.CancelTask(it.taskID) {
+			return
+		}
+	}
 	it.job.stop()
+}
+
+func (a *App) retryAllFailed() {
+	var failed []*item
+	for _, it := range a.items {
+		if it.status == stFailed {
+			failed = append(failed, it)
+		}
+	}
+	for _, it := range failed {
+		a.retry(it)
+	}
 }
 
 func (a *App) retry(it *item) {
@@ -697,11 +795,11 @@ func (a *App) stopAll() {
 	}
 }
 
-func (a *App) confirmQuit() {
+func (a *App) confirmQuit(win *mygo.Window, active int) {
 	res, err := mygo.Dialog.Message(mygo.MessageOptions{
-		Parent:             a.win,
+		Parent:             win,
 		Type:               mygo.MessageWarning,
-		Message:            fmt.Sprintf("%d downloads are still running", a.activeCount()),
+		Message:            fmt.Sprintf("%d downloads are still running", active),
 		Detail:             "Quit anyway? They pick up where they left off when you download them again.",
 		Buttons:            []string{"Cancel", "Quit"},
 		DestructiveButtons: []int{1},
@@ -785,14 +883,19 @@ func (a *App) apply(jobID int64, e dui.Event) {
 		if e.Kind != "start" && e.Kind != "info" && e.Kind != "done" && e.Kind != "error" {
 			return
 		}
-		// An item of a playlist: a row of its own, under its playlist's.
-		parent := a.byTask[[2]int64{jobID, 1}]
-		it = &item{key: a.newKey(), url: e.URL, title: shortLink(e.URL), status: stLooking, when: time.Now(), frac: -1}
-		if parent != nil {
-			it.job = parent.job
+		// An item of a playlist or subscription batch: a row of its own.
+		j := a.jobs[jobID]
+		if j == nil {
+			if parent := a.byTask[[2]int64{jobID, 1}]; parent != nil {
+				j = parent.job
+			}
 		}
+		it = &item{key: a.newKey(), taskID: e.Task, url: e.URL, title: shortLink(e.URL), status: stLooking, when: time.Now(), frac: -1, job: j}
 		a.items = append([]*item{it}, a.items...)
 		a.byTask[k] = it
+	}
+	if it.taskID == 0 {
+		it.taskID = e.Task
 	}
 	switch e.Kind {
 	case "info":
@@ -813,7 +916,7 @@ func (a *App) apply(jobID int64, e dui.Event) {
 	case "process":
 		it.status, it.stage = stProcessing, e.Stage
 	case "done":
-		it.status, it.path, it.size, it.skipped = stDone, e.Path, e.Size, e.Skipped
+		it.status, it.path, it.size, it.skipped, it.missing = stDone, e.Path, e.Size, e.Skipped, false
 		if e.Title != "" && !it.titled {
 			it.title = e.Title
 		}
@@ -833,7 +936,7 @@ func (a *App) apply(jobID int64, e dui.Event) {
 		it.status = stStopped
 		it.stage = ""
 		if e.Path != "" { // a live recording, saved
-			it.status, it.path, it.size = stDone, e.Path, e.Size
+			it.status, it.path, it.size, it.missing = stDone, e.Path, e.Size, false
 		}
 		delete(a.byTask, k)
 	case "playlist":
@@ -890,6 +993,7 @@ func (a *App) wantThumb(it *item) {
 				return
 			}
 			a.thumbs[u] = b
+			a.pruneThumbs()
 			for _, x := range a.items {
 				if x.thumbURL == u {
 					x.thumb = b
@@ -907,6 +1011,27 @@ func (a *App) wantThumb(it *item) {
 			fetch(true)
 		}
 	}()
+}
+
+// pruneThumbs bounds the decoded bitmap cache by evicting entries no longer
+// referenced by any item in the list.
+func (a *App) pruneThumbs() {
+	const maxThumbs = 120
+	if len(a.thumbs) <= maxThumbs {
+		return
+	}
+	used := map[string]bool{}
+	for _, it := range a.items {
+		if it.thumbURL != "" {
+			used[it.thumbURL] = true
+		}
+	}
+	for u := range a.thumbs {
+		if !used[u] {
+			delete(a.thumbs, u)
+			delete(a.thumbAsk, u)
+		}
+	}
 }
 
 // ---- subscriptions ---------------------------------------------------------------------------
@@ -951,22 +1076,37 @@ func (a *App) checkSubs() {
 	if a.checking || len(a.subs) == 0 {
 		return
 	}
+	a.ensureSem()
 	a.checking = true
 	subs := append([]store.Subscription(nil), a.subs...)
 	s := *a.settings
+	sem := a.sem
 	go func() {
 		_, _, _ = syncBrowserCookies()
 		total := 0
 		for _, sub := range subs {
-			j := &job{id: a.jobSeq.Add(1), url: sub.URL, opts: core.Options{Audio: sub.Audio, Source: "subs"}, discard: make(chan struct{})}
 			ctx, cancel := context.WithCancel(context.Background())
-			j.cancel = cancel
-			r, err := core.New(&s, core.Options{Audio: sub.Audio, Source: "subs"}, &reporter{a: a, job: j.id})
+			opts := core.Options{Audio: sub.Audio, Source: "subs"}
+			j := &job{id: a.jobSeq.Add(1), url: sub.URL, opts: opts, cancel: cancel, discard: make(chan struct{})}
+			r, err := core.New(&s, opts, &reporter{a: a, job: j.id})
 			if err != nil {
+				cancel()
 				continue
 			}
-			r.ShareLimit(a.sem)
+			r.ShareLimit(sem)
+			r.Discard = j.discard
+			j.runner = r
+			a.update(func() {
+				if a.jobs == nil {
+					a.jobs = map[int64]*job{}
+				}
+				a.jobs[j.id] = j
+			})
 			cr := r.CheckSubscription(ctx, sub)
+			cancel()
+			a.update(func() {
+				delete(a.jobs, j.id)
+			})
 			total += cr.New
 		}
 		fresh, _ := store.Subscriptions()
@@ -1011,8 +1151,9 @@ func (a *App) refreshFFmpeg() {
 
 func (a *App) installFFmpeg() {
 	a.ffBusy, a.ffErr, a.ffProgress = true, "", 0
+	proxy := a.settings.Proxy
 	go func() {
-		c, _ := netx.NewClient(netx.Options{Proxy: a.settings.Proxy})
+		c, _ := netx.NewClient(netx.Options{Proxy: proxy})
 		last := time.Time{}
 		_, err := ff.Install(context.Background(), c, func(done, total int64) {
 			if total > 0 && time.Since(last) > 100*time.Millisecond {

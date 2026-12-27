@@ -325,6 +325,18 @@ func (r *Runner) fetchNative(ctx context.Context, task int, sel media.Selection,
 				progs[i].Downloaded.Store(fi.Size())
 				return
 			}
+			// An earlier run may have already finished and renamed this HLS track to .ts or .mp4.
+			if p.format.Protocol == "m3u8" && strings.HasSuffix(p.path, ".hls") {
+				base := strings.TrimSuffix(p.path, ".hls")
+				for _, altExt := range []string{".mp4", ".ts"} {
+					if fi, err := os.Stat(base + altExt); err == nil && fi.Size() > 0 {
+						p.path = base + altExt
+						progs[i].Total.Store(fi.Size())
+						progs[i].Downloaded.Store(fi.Size())
+						return
+					}
+				}
+			}
 			job := &download.Job{URL: p.format.URL, Headers: p.format.Headers, Dest: p.path, Client: r.Client, Limiter: r.limiter,
 				Conns: r.conns(), Progress: progs[i], Discard: r.Discard}
 			if p.format.Protocol == "m3u8" {
@@ -341,6 +353,8 @@ func (r *Runner) fetchNative(ctx context.Context, task int, sel media.Selection,
 						p.path = np
 					}
 				}
+			} else if p.format.Protocol == "mpd" {
+				errs[i] = download.Segments(ctx, job, p.format.InitURL, p.format.Segments)
 			} else {
 				errs[i] = download.HTTP(ctx, job)
 			}
@@ -355,7 +369,9 @@ func (r *Runner) fetchNative(ctx context.Context, task int, sel media.Selection,
 	return parts, nil
 }
 
-// finish merges, cuts, converts, tags and moves the file into place.
+// finish merges, cuts, converts, embeds subtitles, tags and moves the file
+// into place — collapsing merge/convert/subs/chapters/metadata into a single
+// FFmpeg pass whenever no timeline edit (cut / sponsor removal) is needed.
 func (r *Runner) finish(ctx context.Context, task int, m *media.Media, sel media.Selection, parts []part, stem, target string, audio bool, final *string) (string, error) {
 	cur := parts[0].path
 	n := 0
@@ -382,53 +398,68 @@ func (r *Runner) finish(ctx context.Context, task int, m *media.Media, sel media
 		return *final, replace(cur, *final)
 	}
 
+	// Collect inputs in [video, audio] order when split.
+	inputs := []string{parts[0].path}
 	if len(parts) == 2 {
-		ext := target
-		if ff.AudioOnly(ext) {
-			ext = "mkv"
-		}
 		video, aud := parts[0].path, parts[1].path
 		if !parts[0].format.HasVideo() {
 			video, aud = aud, video
 		}
-		if err := step("Merging", ext, func(in, out string) error { return ff.Merge(ctx, r.ffmpeg, video, aud, out) }); err != nil {
-			return "", err
-		}
-		os.Remove(parts[1].path)
-		os.Remove(parts[0].path)
+		inputs = []string{video, aud}
 	}
-	if r.section != nil {
-		s := *r.section
-		if err := step("Cutting", extOf(cur), func(in, out string) error { return ff.Cut(ctx, r.ffmpeg, in, out, s[0], s[1]) }); err != nil {
-			return "", err
-		}
-	}
+
+	// Prepare optional chapters (SponsorBlock mark or video chapters) and SponsorBlock remove intervals.
+	var chapters []ff.Chapter
+	var removeKeep [][2]float64
 	if r.sponsorMode != "" && m.Site == "YouTube" && m.ID != "" {
-		r.sponsors(ctx, task, m, &cur, step)
+		chapters, removeKeep = r.resolveSponsors(ctx, m)
 	}
-	if extOf(cur) != target {
-		stage := "Converting"
-		if ff.AudioOnly(target) && !ff.AudioOnly(extOf(cur)) {
-			stage = "Extracting audio"
-		}
-		if err := step(stage, target, func(in, out string) error { return ff.Convert(ctx, r.ffmpeg, in, out) }); err != nil {
-			return "", err
+	if len(chapters) == 0 && len(m.Chapters) > 0 && r.S.Metadata && r.section == nil && len(removeKeep) == 0 {
+		for _, ch := range m.Chapters {
+			chapters = append(chapters, ff.Chapter{Start: ch.Start, End: ch.End, Title: ch.Title})
 		}
 	}
-	subs := r.subtitles(ctx, task, m, stem, target, audio)
-	if len(subs) > 0 && r.S.EmbedSubs && !r.O.SubFiles && !audio {
-		if err := step("Adding subtitles", target, func(in, out string) error { return ff.EmbedSubs(ctx, r.ffmpeg, in, out, subs) }); err == nil {
-			for _, s := range subs {
-				os.Remove(s.Path)
+
+	// Timeline edits (Cut / SponsorBlock remove) require a single input first.
+	needTimelineEdit := r.section != nil || len(removeKeep) > 0
+	if needTimelineEdit {
+		if len(inputs) == 2 {
+			ext := target
+			if ff.AudioOnly(ext) {
+				ext = "mkv"
+			}
+			if err := step("Merging", ext, func(in, out string) error { return ff.Merge(ctx, r.ffmpeg, inputs[0], inputs[1], out) }); err != nil {
+				return "", err
+			}
+			os.Remove(inputs[0])
+			os.Remove(inputs[1])
+		}
+		if r.section != nil {
+			s := *r.section
+			if err := step("Cutting", extOf(cur), func(in, out string) error { return ff.Cut(ctx, r.ffmpeg, in, out, s[0], s[1]) }); err != nil {
+				return "", err
 			}
 		}
+		if len(removeKeep) > 0 {
+			_ = step("Removing sponsors", extOf(cur), func(in, out string) error { return ff.Keep(ctx, r.ffmpeg, in, out, removeKeep) })
+		}
+		inputs = []string{cur}
 	}
+
+	subs := r.subtitles(ctx, task, m, stem, target, audio)
+	var embedSubs []ff.SubFile
+	if len(subs) > 0 && r.S.EmbedSubs && !r.O.SubFiles && !audio {
+		embedSubs = subs
+	}
+
 	cover := ""
 	if r.S.Metadata || r.S.Thumbnail || r.O.MediaServer || r.S.MediaServer {
 		cover = r.thumbnail(ctx, m, stem, r.ffmpeg)
 	}
+
+	var meta map[string]string
 	if r.S.Metadata {
-		meta := map[string]string{"title": m.Title, "artist": m.Author, "comment": m.URL}
+		meta = map[string]string{"title": m.Title, "artist": m.Author, "comment": m.URL}
 		if !m.Date.IsZero() {
 			meta["date"] = m.Date.Format("2006-01-02")
 		}
@@ -438,13 +469,61 @@ func (r *Runner) finish(ctx context.Context, task int, m *media.Media, sel media
 			}
 			meta["description"] = d
 		}
+	}
+
+	needFinalize := len(inputs) > 1 || extOf(inputs[0]) != target || len(embedSubs) > 0 || len(chapters) > 0 || len(meta) > 0
+	if needFinalize {
+		stage := "Finalizing"
+		switch {
+		case len(inputs) > 1:
+			stage = "Merging"
+		case ff.AudioOnly(target) && !ff.AudioOnly(extOf(inputs[0])):
+			stage = "Extracting audio"
+		case extOf(inputs[0]) != target:
+			stage = "Converting"
+		case len(embedSubs) > 0:
+			stage = "Adding subtitles"
+		case len(chapters) > 0:
+			stage = "Marking sponsors"
+		case len(meta) > 0:
+			stage = "Writing metadata"
+		}
 		useCover := ""
-		if audio || target == "mkv" {
+		if r.S.Metadata && cover != "" {
 			useCover = cover
 		}
-		// Tagging is a nicety: if FFmpeg can't, keep the file as it is.
-		_ = step("Writing metadata", target, func(in, out string) error { return ff.Tag(ctx, r.ffmpeg, in, out, meta, useCover) })
+		r.Rep.Emit(ui.Event{Kind: "process", Task: task, Stage: stage})
+		n++
+		out := fmt.Sprintf("%s.step%d.%s", stem, n, target)
+		err := ff.Finalize(ctx, r.ffmpeg, out, ff.FinalizeOptions{
+			Inputs:    inputs,
+			AudioOnly: ff.AudioOnly(target),
+			Subs:      embedSubs,
+			Chapters:  chapters,
+			Meta:      meta,
+			Cover:     useCover,
+		})
+		if err != nil {
+			os.Remove(out)
+			// If metadata/chapters were the only extra operation on a valid container, keep the file.
+			if len(inputs) == 1 && extOf(inputs[0]) == target && len(embedSubs) == 0 {
+				cur = inputs[0]
+			} else {
+				return "", err
+			}
+		} else {
+			for _, in := range inputs {
+				os.Remove(in)
+			}
+			for _, s := range embedSubs {
+				os.Remove(s.Path)
+			}
+			cur = out
+		}
+	} else {
+		cur = inputs[0]
 	}
+
 	r.placeCover(cover, stem)
 	return *final, replace(cur, *final)
 }
@@ -475,10 +554,10 @@ func replace(from, to string) error {
 	return nil
 }
 
-func (r *Runner) sponsors(ctx context.Context, task int, m *media.Media, cur *string, step func(string, string, func(string, string) error) error) {
+func (r *Runner) resolveSponsors(ctx context.Context, m *media.Media) ([]ff.Chapter, [][2]float64) {
 	segs, err := sponsor.Fetch(ctx, r.Client, m.ID, r.sponsorCats)
 	if err != nil || len(segs) == 0 {
-		return
+		return nil, nil
 	}
 	offset, end := 0.0, m.Duration
 	if r.section != nil { // times shift when only a section was kept
@@ -500,17 +579,14 @@ func (r *Runner) sponsors(ctx context.Context, task int, m *media.Media, cur *st
 		shifted = append(shifted, s)
 	}
 	if len(shifted) == 0 {
-		return
+		return nil, nil
 	}
 	dur := m.Duration
 	if end > 0 {
 		dur = end - offset
 	}
-	ext := extOf(*cur)
 	if r.sponsorMode == "remove" {
-		keep := sponsor.Keep(shifted, dur)
-		_ = step("Removing sponsors", ext, func(in, out string) error { return ff.Keep(ctx, r.ffmpeg, in, out, keep) })
-		return
+		return nil, sponsor.Keep(shifted, dur)
 	}
 	var ch []ff.Chapter
 	pos := 0.0
@@ -524,7 +600,7 @@ func (r *Runner) sponsors(ctx context.Context, task int, m *media.Media, cur *st
 	if dur > pos {
 		ch = append(ch, ff.Chapter{Start: pos, End: dur, Title: "Video"})
 	}
-	_ = step("Marking sponsors", ext, func(in, out string) error { return ff.Chapters(ctx, r.ffmpeg, in, out, ch) })
+	return ch, nil
 }
 
 // thumbnail saves the picture as stem.thumb.jpg (converting WebP when FFmpeg

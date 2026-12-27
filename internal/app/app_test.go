@@ -1,6 +1,7 @@
 package app
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -304,4 +305,39 @@ func TestHelpers(t *testing.T) {
 	if d := parseMVHDDuration(mvhd); int(d+0.5) != 7883 {
 		t.Errorf("parseMVHDDuration: %v", d)
 	}
+
+	// Search filtering matches title/site/url.
+	a := newTestApp(t)
+	a.items = []*item{
+		{key: 1, title: "Go Concurrency", site: "YouTube", url: "https://youtu.be/1", status: stDone},
+		{key: 2, title: "Rust Async", site: "Vimeo", url: "https://vimeo.com/2", status: stDone},
+	}
+	a.search = "vimeo"
+	if vis := a.visibleItems(); len(vis) != 1 || vis[0].key != 2 {
+		t.Errorf("search filter got %+v", vis)
+	}
+
+	// pageDest numbers collisions cleanly: (2), (3), not (2) (3).
+	dir := t.TempDir()
+	s := config.Defaults()
+	s.Folder = dir
+	p1 := pageDest(s, "clip")
+	if err := writeDummy(p1); err != nil {
+		t.Fatal(err)
+	}
+	p2 := pageDest(s, "clip")
+	if !strings.HasSuffix(p2, "clip (2).mp4") {
+		t.Fatalf("p2 = %q", p2)
+	}
+	if err := writeDummy(p2); err != nil {
+		t.Fatal(err)
+	}
+	p3 := pageDest(s, "clip")
+	if !strings.HasSuffix(p3, "clip (3).mp4") {
+		t.Fatalf("p3 = %q", p3)
+	}
+}
+
+func writeDummy(p string) error {
+	return os.WriteFile(p, []byte("x"), 0o644)
 }

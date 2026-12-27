@@ -81,12 +81,18 @@ func table(header []string, rows [][]string) {
 }
 
 // extractFlags are the flags info and formats share.
-func extractFlags(f *flags) func() core.Options {
+func extractFlags(f *flags) func() (core.Options, error) {
 	cookies := f.str("", "cookies", "FILE", "use a Netscape cookie file")
 	noCookies := f.boolean("", "no-cookies", "use no cookies at all")
 	proxy := f.str("", "proxy", "URL", "proxy, e.g. socks5://127.0.0.1:1080")
-	return func() core.Options {
-		return core.Options{CookieFile: *cookies, NoCookies: *noCookies, Proxy: *proxy}
+	headers := f.strSlice("H", "header", "K:V", "add an HTTP header (repeatable)")
+	referer := f.str("", "referer", "URL", "send this Referer HTTP header")
+	return func() (core.Options, error) {
+		hdrs, err := parseHeaders(*headers, *referer)
+		if err != nil {
+			return core.Options{}, usageErr("%v", err)
+		}
+		return core.Options{CookieFile: *cookies, NoCookies: *noCookies, Proxy: *proxy, Headers: hdrs}, nil
 	}
 }
 
@@ -117,7 +123,11 @@ func cmdInfo(ctx context.Context, args []string) error {
 	if len(f.args) != 1 {
 		return usageErr("give one link: downit info <url>")
 	}
-	m, err := lookup(ctx, opts(), f.args[0])
+	o, err := opts()
+	if err != nil {
+		return err
+	}
+	m, err := lookup(ctx, o, f.args[0])
 	if err != nil {
 		return err
 	}
@@ -231,7 +241,11 @@ func cmdFormats(ctx context.Context, args []string) error {
 	if len(f.args) != 1 {
 		return usageErr("give one link: downit formats <url>")
 	}
-	m, err := lookup(ctx, opts(), f.args[0])
+	o, err := opts()
+	if err != nil {
+		return err
+	}
+	m, err := lookup(ctx, o, f.args[0])
 	if err != nil {
 		return err
 	}

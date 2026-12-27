@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"downit/internal/media"
@@ -166,18 +167,25 @@ func extractBilibili(ctx context.Context, x *Context, u *url.URL) (*media.Media,
 	client := *x.Client
 	client.Jar = jar
 	home, _ := url.Parse("https://www.bilibili.com/")
+	hasUserCookies := false
 	if x.Client.Jar != nil {
-		jar.SetCookies(home, x.Client.Jar.Cookies(home))
-	}
-	if _, _, err := netx.Get(ctx, &client, "https://www.bilibili.com/", nil, 2<<20); err != nil {
-		var se *netx.StatusError
-		if asStatusErr(err, &se) && se.Code == 412 {
-			cleanJar, _ := cookiejar.New(nil)
-			client.Jar = cleanJar
-			_, _, err = netx.Get(ctx, &client, "https://www.bilibili.com/", nil, 2<<20)
+		if cs := x.Client.Jar.Cookies(home); len(cs) > 0 {
+			hasUserCookies = true
+			jar.SetCookies(home, cs)
 		}
-		if err != nil {
-			return nil, err
+	}
+	biliApplyCachedBuvid(jar, home)
+	if !hasUserCookies && !biliHasBuvid(jar, home) {
+		if _, _, err := netx.Get(ctx, &client, "https://www.bilibili.com/", nil, 2<<20); err != nil {
+			var se *netx.StatusError
+			if asStatusErr(err, &se) && se.Code == 412 {
+				cleanJar, _ := cookiejar.New(nil)
+				client.Jar = cleanJar
+				_, _, err = netx.Get(ctx, &client, "https://www.bilibili.com/", nil, 2<<20)
+			}
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	if u.Hostname() == "b23.tv" { // short link
@@ -303,9 +311,11 @@ func extractBilibili(ctx context.Context, x *Context, u *url.URL) (*media.Media,
 			cleanJar, _ := cookiejar.New(nil)
 			cleanClient := *x.Client
 			cleanClient.Jar = cleanJar
+			biliInvalidateCache()
 			_, _, _ = netx.Get(ctx, &cleanClient, "https://www.bilibili.com/", nil, 2<<20)
 			biliEnsureBuvid(ctx, &cleanClient, home, ref)
-			if mk := biliWBIKey(ctx, &cleanClient, ref); mk != "" {
+			mk := biliWBIKey(ctx, &cleanClient, ref)
+			if mk != "" {
 				pu = "https://api.bilibili.com/x/player/wbi/playurl?" + biliSignWBI(playParams, mk)
 			} else {
 				pu = "https://api.bilibili.com/x/player/playurl?" + biliEncodeParams(playParams)
@@ -313,7 +323,7 @@ func extractBilibili(ctx context.Context, x *Context, u *url.URL) (*media.Media,
 			pb, _, err = netx.Get(ctx, &cleanClient, pu, ref, 8<<20)
 			if err == nil {
 				client = cleanClient
-				mixinKey = biliWBIKey(ctx, &cleanClient, ref)
+				mixinKey = mk
 			}
 		}
 	}
@@ -412,12 +422,35 @@ var biliMixinTable = [64]int{
 	36, 20, 34, 44, 52,
 }
 
-func biliEnsureBuvid(ctx context.Context, client *http.Client, home *url.URL, ref map[string]string) {
-	if client.Jar == nil {
+var biliCache struct {
+	sync.Mutex
+	buvid3, buvid4 string
+	buvidUntil     time.Time
+	wbiKey         string
+	wbiUntil       time.Time
+}
+
+func biliInvalidateCache() {
+	biliCache.Lock()
+	biliCache.buvid3, biliCache.buvid4 = "", ""
+	biliCache.buvidUntil = time.Time{}
+	biliCache.wbiKey = ""
+	biliCache.wbiUntil = time.Time{}
+	biliCache.Unlock()
+}
+
+func biliApplyCachedBuvid(jar http.CookieJar, home *url.URL) {
+	if jar == nil {
+		return
+	}
+	biliCache.Lock()
+	b3, b4, valid := biliCache.buvid3, biliCache.buvid4, time.Now().Before(biliCache.buvidUntil)
+	biliCache.Unlock()
+	if !valid || (b3 == "" && b4 == "") {
 		return
 	}
 	has3, has4 := false, false
-	for _, c := range client.Jar.Cookies(home) {
+	for _, c := range jar.Cookies(home) {
 		if c.Name == "buvid3" && c.Value != "" {
 			has3 = true
 		}
@@ -425,7 +458,40 @@ func biliEnsureBuvid(ctx context.Context, client *http.Client, home *url.URL, re
 			has4 = true
 		}
 	}
-	if has3 && has4 {
+	var cs []*http.Cookie
+	if !has3 && b3 != "" {
+		cs = append(cs, &http.Cookie{Name: "buvid3", Value: b3, Path: "/", Domain: ".bilibili.com"})
+	}
+	if !has4 && b4 != "" {
+		cs = append(cs, &http.Cookie{Name: "buvid4", Value: b4, Path: "/", Domain: ".bilibili.com"})
+	}
+	if len(cs) > 0 {
+		jar.SetCookies(home, cs)
+	}
+}
+
+func biliHasBuvid(jar http.CookieJar, home *url.URL) bool {
+	if jar == nil {
+		return false
+	}
+	has3, has4 := false, false
+	for _, c := range jar.Cookies(home) {
+		if c.Name == "buvid3" && c.Value != "" {
+			has3 = true
+		}
+		if c.Name == "buvid4" && c.Value != "" {
+			has4 = true
+		}
+	}
+	return has3 && has4
+}
+
+func biliEnsureBuvid(ctx context.Context, client *http.Client, home *url.URL, ref map[string]string) {
+	if client.Jar == nil {
+		return
+	}
+	biliApplyCachedBuvid(client.Jar, home)
+	if biliHasBuvid(client.Jar, home) {
 		return
 	}
 	sb, _, err := netx.Get(ctx, client, "https://api.bilibili.com/x/frontend/finger/spi", ref, 1<<20)
@@ -440,20 +506,27 @@ func biliEnsureBuvid(ctx context.Context, client *http.Client, home *url.URL, re
 		} `json:"data"`
 	}
 	if json.Unmarshal(sb, &spi) == nil && spi.Code == 0 {
-		var cs []*http.Cookie
-		if !has3 && spi.Data.B3 != "" {
-			cs = append(cs, &http.Cookie{Name: "buvid3", Value: spi.Data.B3, Path: "/", Domain: ".bilibili.com"})
+		biliCache.Lock()
+		if spi.Data.B3 != "" {
+			biliCache.buvid3 = spi.Data.B3
 		}
-		if !has4 && spi.Data.B4 != "" {
-			cs = append(cs, &http.Cookie{Name: "buvid4", Value: spi.Data.B4, Path: "/", Domain: ".bilibili.com"})
+		if spi.Data.B4 != "" {
+			biliCache.buvid4 = spi.Data.B4
 		}
-		if len(cs) > 0 {
-			client.Jar.SetCookies(home, cs)
-		}
+		biliCache.buvidUntil = time.Now().Add(6 * time.Hour)
+		biliCache.Unlock()
+		biliApplyCachedBuvid(client.Jar, home)
 	}
 }
 
 func biliWBIKey(ctx context.Context, client *http.Client, ref map[string]string) string {
+	biliCache.Lock()
+	if biliCache.wbiKey != "" && time.Now().Before(biliCache.wbiUntil) {
+		k := biliCache.wbiKey
+		biliCache.Unlock()
+		return k
+	}
+	biliCache.Unlock()
 	nb, _, err := netx.Get(ctx, client, "https://api.bilibili.com/x/web-interface/nav", ref, 2<<20)
 	if err != nil {
 		return ""
@@ -484,7 +557,12 @@ func biliWBIKey(ctx context.Context, client *http.Client, ref map[string]string)
 	for i := 0; i < 32; i++ {
 		key[i] = raw[biliMixinTable[i]]
 	}
-	return string(key[:])
+	k := string(key[:])
+	biliCache.Lock()
+	biliCache.wbiKey = k
+	biliCache.wbiUntil = time.Now().Add(6 * time.Hour)
+	biliCache.Unlock()
+	return k
 }
 
 func biliEncodeParams(params map[string]string) string {

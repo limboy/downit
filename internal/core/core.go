@@ -86,6 +86,7 @@ type Runner struct {
 	seq         atomic.Int64
 	mu          sync.Mutex
 	results     []Result
+	taskCancels map[int]context.CancelFunc
 }
 
 // Result is how one item ended.
@@ -216,11 +217,11 @@ func New(s *config.Settings, o Options, rep ui.Reporter) (*Runner, error) {
 	if o.NoCookies {
 		cookieFile = ""
 	}
-	r.Client, err = netx.NewClient(netx.Options{Proxy: proxy, CookieFile: cookieFile})
+	r.Client, err = netx.NewClient(netx.Options{Proxy: proxy, CookieFile: cookieFile, PublicOnly: o.PublicOnly})
 	if err != nil {
 		return nil, usagef("%v", err)
 	}
-	r.X = &extract.Context{Client: r.Client, CookieFile: cookieFile, NoCookies: o.NoCookies, Proxy: proxy, Headers: o.Headers}
+	r.X = &extract.Context{Client: r.Client, CookieFile: cookieFile, NoCookies: o.NoCookies, Proxy: proxy, Headers: o.Headers, MaxItems: o.MaxItems}
 	r.ffmpeg = ff.Path()
 	if r.ffmpeg == "" {
 		if o.To != "" {
@@ -238,7 +239,21 @@ func New(s *config.Settings, o Options, rep ui.Reporter) (*Runner, error) {
 		n = 1
 	}
 	r.sem = make(chan struct{}, n)
+	r.taskCancels = map[int]context.CancelFunc{}
 	return r, nil
+}
+
+// CancelTask cancels a single task (e.g. one item inside a playlist) without
+// stopping sibling tasks in the same Runner.
+func (r *Runner) CancelTask(task int) bool {
+	r.mu.Lock()
+	cancel := r.taskCancels[task]
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		return true
+	}
+	return false
 }
 
 // ShareLimit makes this runner count against a limit of downloads at once
@@ -432,26 +447,37 @@ func (r *Runner) fail(task int, u, title string, err error) {
 
 // item downloads one media item. Playlist results are recorded by the caller.
 func (r *Runner) item(ctx context.Context, task int, t Target) Result {
+	tctx, cancel := context.WithCancel(ctx)
+	r.mu.Lock()
+	r.taskCancels[task] = cancel
+	r.mu.Unlock()
+	defer func() {
+		cancel()
+		r.mu.Lock()
+		delete(r.taskCancels, task)
+		r.mu.Unlock()
+	}()
+
 	if t.Media == nil {
 		r.Rep.Emit(ui.Event{Kind: "start", Task: task, URL: t.URL})
 	}
-	if !r.acquire(ctx) {
+	if !r.acquire(tctx) {
 		r.Rep.Emit(ui.Event{Kind: "stopped", Task: task, URL: t.URL})
-		return Result{URL: t.URL, Stopped: true, Err: ctx.Err()}
+		return Result{URL: t.URL, Stopped: true, Err: tctx.Err()}
 	}
 	defer r.release()
 	began := time.Now()
 	m := t.Media
 	if m == nil {
 		var err error
-		if m, err = r.extract(ctx, t.URL); err != nil {
+		if m, err = r.extract(tctx, t.URL); err != nil {
 			return r.failItem(task, t.URL, "", err)
 		}
 		if m.IsPlaylist {
 			return r.failItem(task, t.URL, m.Title, fmt.Errorf("this item is itself a playlist; download it on its own"))
 		}
 	}
-	res, err := r.download(ctx, task, t, m, began)
+	res, err := r.download(tctx, task, t, m, began)
 	if err != nil {
 		return r.failItem(task, t.URL, m.Title, err)
 	}
