@@ -131,3 +131,17 @@ internal/config    settings
 Downloads split files into ranges fetched over several connections and record
 finished chunks in `<file>.part.json`, so an interrupted download picks up where
 it stopped. DRM-protected media can't be downloaded.
+
+## Releasing
+
+1. Set the version in `mygo.json`, `Makefile` and `internal/cli/cli.go`, and add its section
+   to `CHANGELOG.md`, which becomes the release notes.
+2. Commit and push, then run `make release`. It builds, signs and notarizes the app, and
+   uploads it with its signed update to a draft GitHub release.
+3. Publish the draft: `gh release edit v<version> --draft=false`. Installed apps offer the
+   update at their next check.
+
+It needs a Developer ID certificate in the keychain, the notary credentials saved as
+`downit-notary` (`xcrun notarytool store-credentials downit-notary`), and the update key
+(`UPDATE_KEY` in the `Makefile`). Installed apps only accept updates signed with that key, so
+keep a backup of it.

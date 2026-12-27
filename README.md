@@ -58,7 +58,12 @@ media links, HLS and DASH streams, and pages that show their video plainly.
 
 ## Get started
 
-There are no prebuilt downloads yet. Building takes [Go](https://go.dev/dl/) 1.27.3 or newer:
+Download the disk image from the [latest release](https://github.com/limboy/downit/releases/latest),
+open it and drag Downit to Applications. It needs a Mac with Apple silicon, and updates itself
+from then on.
+
+To build it yourself, or to get the `downit` command, you need [Go](https://go.dev/dl/) 1.27.3
+or newer:
 
 ```sh
 git clone https://github.com/limboy/downit.git

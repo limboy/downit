@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater"
+	updaterui "github.com/egoist/mygo/plugins/updater/native"
 	"github.com/egoist/mygo/ui"
 
 	"downit/internal/config"
@@ -254,6 +256,7 @@ func Run(opts LaunchOptions) error {
 		return nil // the running app comes to the front
 	}
 	mygo.App.SetName("Downit")
+	mygo.Use(updaterui.Plugin) // before the menu, which has its item
 	mygo.App.SetMenu(a.buildMenu())
 	mygo.App.OnSecondInstance(func(args []string, _ string) {
 		a.handleSecondInstance(args)
@@ -331,7 +334,19 @@ func (a *App) buildMenu() *mygo.Menu {
 		}
 	}
 	return mygo.NewMenu([]*mygo.MenuItem{
-		{Role: mygo.RoleAppMenu},
+		// RoleAppMenu's items, with the updater's after About.
+		{Label: "Downit", Submenu: []*mygo.MenuItem{
+			{Role: mygo.RoleAbout},
+			updater.MenuItem(),
+			mygo.Separator(),
+			{Role: mygo.RoleServices},
+			mygo.Separator(),
+			{Role: mygo.RoleHide},
+			{Role: mygo.RoleHideOthers},
+			{Role: mygo.RoleUnhide},
+			mygo.Separator(),
+			{Role: mygo.RoleQuit},
+		}},
 		{Label: "File", Submenu: []*mygo.MenuItem{
 			{Label: "New Download", Accelerator: "CmdOrCtrl+N", Click: func(*mygo.MenuItem, *mygo.Window) {
 				a.openWindow()

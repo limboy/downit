@@ -3,7 +3,7 @@
   "private": true,
   "scripts": {
     "dev": "go tool mygo dev",
-    "build": "go tool mygo build",
+    "build": "go tool mygo build -skip-notarize",
     "test": "go tool mygo vet . && go test ./..."
   }
 }

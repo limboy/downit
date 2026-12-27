@@ -6,6 +6,13 @@
   "main": "./cmd/downit",
   "out": "build",
   "icon": "resources/icon.png",
+  "macos": {
+    "notarize": { "keychainProfile": "downit-notary" }
+  },
+  "updates": {
+    "publicKey": "1WmlJVOsBN7GkKy2Ds5pvmDiqZg39bbfsQIb1ySILAc=",
+    "github": "limboy/downit"
+  },
   "linux": {
     "command": ["downit"]
   }
