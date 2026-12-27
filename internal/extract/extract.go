@@ -34,7 +34,11 @@ type Site struct {
 }
 
 // Sites are the extractors written into Downit itself.
-var Sites = []Site{youtubeSite, vimeoSite, xSite, tiktokSite, twitchSite, kickSite, soundcloudSite, dailymotionSite, streamableSite, odyseeSite, bandcampSite, bilibiliSite, archiveSite, blueskySite, peertubeSite}
+var Sites []Site
+
+func init() {
+	Sites = []Site{youtubeSite, vimeoSite, xSite, tiktokSite, redditSite, twitchSite, kickSite, soundcloudSite, dailymotionSite, streamableSite, odyseeSite, bandcampSite, bilibiliSite, archiveSite, blueskySite, peertubeSite}
+}
 
 // ErrNoMedia means nothing downloadable was found.
 var ErrNoMedia = errors.New("no video or audio found at this link")

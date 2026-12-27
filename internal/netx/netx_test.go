@@ -49,3 +49,18 @@ func TestCheckPublicBlocksPrivateAndCGNAT(t *testing.T) {
 		t.Errorf("expected localhost to be rejected")
 	}
 }
+
+func TestDynamicLimiterSetRate(t *testing.T) {
+	lim := NewDynamicLimiter(0)
+	if err := lim.Wait(context.Background(), 1<<20); err != nil {
+		t.Fatalf("unlimited wait failed: %v", err)
+	}
+	lim.SetRate(1000)
+	if err := lim.Wait(context.Background(), 500); err != nil {
+		t.Fatalf("within burst failed: %v", err)
+	}
+	lim.SetRate(0)
+	if err := lim.Wait(context.Background(), 10<<20); err != nil {
+		t.Fatalf("re-unlimited wait failed: %v", err)
+	}
+}

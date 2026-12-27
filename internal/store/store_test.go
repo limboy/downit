@@ -45,4 +45,15 @@ func TestTouchDownload(t *testing.T) {
 	if len(all) != 1 || all[0].Title != "Page Title" {
 		t.Errorf("unknown path touched the library: %+v", all)
 	}
+
+	// FindDone hits the cached index and stays consistent after RemoveWhere.
+	if found := FindDone("cdn example", "63378", "best"); found == nil || found.Path != p {
+		t.Fatalf("FindDone cached lookup failed: %+v", found)
+	}
+	if n, err := RemoveWhere(func(d Download) bool { return d.ID == "63378" }); err != nil || n != 1 {
+		t.Fatalf("RemoveWhere: n=%d err=%v", n, err)
+	}
+	if found := FindDone("cdn example", "63378", "best"); found != nil {
+		t.Fatalf("FindDone returned stale cache entry: %+v", found)
+	}
 }

@@ -128,15 +128,57 @@ func (ct *chromeTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	}
 	resp, err := ct.h2.RoundTrip(req)
 	if errors.Is(err, errFallbackH1) {
-		ct.mu.Lock()
-		if len(ct.h1Only) > 512 {
-			ct.h1Only = map[string]bool{}
+		ct.markH1Only(host)
+		return ct.h1.RoundTrip(req)
+	}
+	// Some CDNs (Cloudflare/Akamai) block Go's HTTP/2 SETTINGS fingerprint with
+	// 403/421 or stream errors while allowing HTTP/1.1 with Chrome TLS.
+	// Retry safe/bodyless requests once over HTTP/1.1 and remember the host.
+	canRetry := req.Body == nil || req.GetBody != nil
+	if err != nil && canRetry && isH2ProtocolErr(err) {
+		if req.Body != nil {
+			if nb, gerr := req.GetBody(); gerr == nil {
+				req = req.Clone(req.Context())
+				req.Body = nb
+			} else {
+				return nil, err
+			}
 		}
-		ct.h1Only[host] = true
-		ct.mu.Unlock()
+		ct.markH1Only(host)
+		return ct.h1.RoundTrip(req)
+	}
+	if err == nil && (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusMisdirectedRequest) && canRetry {
+		if req.Body != nil {
+			nb, gerr := req.GetBody()
+			if gerr != nil {
+				return resp, nil
+			}
+			req = req.Clone(req.Context())
+			req.Body = nb
+		}
+		resp.Body.Close()
+		ct.markH1Only(host)
 		return ct.h1.RoundTrip(req)
 	}
 	return resp, err
+}
+
+func (ct *chromeTransport) markH1Only(host string) {
+	ct.mu.Lock()
+	if len(ct.h1Only) > 512 {
+		ct.h1Only = map[string]bool{}
+	}
+	ct.h1Only[host] = true
+	ct.mu.Unlock()
+}
+
+func isH2ProtocolErr(err error) bool {
+	var se http2.StreamError
+	if errors.As(err, &se) {
+		return true
+	}
+	var ge http2.GoAwayError
+	return errors.As(err, &ge)
 }
 
 func (ct *chromeTransport) CloseIdleConnections() {
@@ -337,12 +379,44 @@ func NewLimiter(rate int64) *Limiter {
 	return &Limiter{rate: float64(rate), tokens: float64(rate), last: time.Now()}
 }
 
+// NewDynamicLimiter returns a shared Limiter whose rate can be changed at
+// runtime (0 = unlimited).
+func NewDynamicLimiter(rate int64) *Limiter {
+	l := &Limiter{last: time.Now()}
+	l.SetRate(rate)
+	return l
+}
+
+// SetRate updates the limiter's byte-per-second cap (<= 0 disables limiting).
+func (l *Limiter) SetRate(rate int64) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if rate <= 0 {
+		l.rate = 0
+		l.tokens = 0
+		l.last = time.Now()
+		return
+	}
+	l.rate = float64(rate)
+	if l.tokens > l.rate || l.tokens < -l.rate {
+		l.tokens = l.rate
+	}
+	l.last = time.Now()
+}
+
 // Wait blocks until n bytes may pass.
 func (l *Limiter) Wait(ctx context.Context, n int) error {
 	if l == nil || n <= 0 {
 		return nil
 	}
 	l.mu.Lock()
+	if l.rate <= 0 {
+		l.mu.Unlock()
+		return nil
+	}
 	now := time.Now()
 	l.tokens += now.Sub(l.last).Seconds() * l.rate
 	if l.tokens > l.rate {

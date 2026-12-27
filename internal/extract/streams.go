@@ -149,14 +149,17 @@ var kickSite = Site{
 
 // ---- Bilibili ------------------------------------------------------------------------------
 
-var reBiliVideo = regexp.MustCompile(`^/(?:video|s/video)/(BV[0-9A-Za-z]{10}|av\d+)`)
+var (
+	reBiliVideo   = regexp.MustCompile(`^/(?:video|s/video)/(BV[0-9A-Za-z]{10}|av\d+)`)
+	reBiliBangumi = regexp.MustCompile(`^/bangumi/play/(ep|ss)(\d+)`)
+)
 
 var bilibiliSite = Site{
 	Name:  "Bilibili",
-	Reads: "videos and multi-part videos (up to 480p signed out)",
+	Reads: "videos, multi-part videos and bangumi episodes",
 	Match: func(u *url.URL) bool {
 		h := strings.TrimPrefix(strings.TrimPrefix(u.Hostname(), "www."), "m.")
-		return (h == "bilibili.com" && reBiliVideo.MatchString(u.Path)) || h == "b23.tv"
+		return (h == "bilibili.com" && (reBiliVideo.MatchString(u.Path) || reBiliBangumi.MatchString(u.Path))) || h == "b23.tv"
 	},
 	Extract: extractBilibili,
 }
@@ -197,15 +200,18 @@ func extractBilibili(ctx context.Context, x *Context, u *url.URL) (*media.Media,
 		resp.Body.Close()
 		u = resp.Request.URL
 	}
-	m := reBiliVideo.FindStringSubmatch(u.Path)
-	if m == nil {
-		return nil, ErrNoMedia
-	}
 	ref := map[string]string{
 		"Referer": "https://www.bilibili.com/",
 		"Origin":  "https://www.bilibili.com",
 	}
 	biliEnsureBuvid(ctx, &client, home, ref)
+	if bm := reBiliBangumi.FindStringSubmatch(u.Path); bm != nil {
+		return extractBilibiliBangumi(ctx, &client, ref, bm[1], bm[2])
+	}
+	m := reBiliVideo.FindStringSubmatch(u.Path)
+	if m == nil {
+		return nil, ErrNoMedia
+	}
 	q := "bvid=" + m[1]
 	if strings.HasPrefix(m[1], "av") {
 		q = "aid=" + strings.TrimPrefix(m[1], "av")
@@ -401,6 +407,162 @@ func extractBilibili(ctx context.Context, x *Context, u *url.URL) (*media.Media,
 		}
 	}
 	return base, nil
+}
+
+func extractBilibiliBangumi(ctx context.Context, client *http.Client, ref map[string]string, kind, idStr string) (*media.Media, error) {
+	q := "ep_id=" + idStr
+	if kind == "ss" {
+		q = "season_id=" + idStr
+	}
+	body, _, err := netx.Get(ctx, client, "https://api.bilibili.com/pgc/view/web/season?"+q, ref, 8<<20)
+	if err != nil {
+		return nil, err
+	}
+	var season struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Result  struct {
+			SeasonID    int64  `json:"season_id"`
+			SeasonTitle string `json:"season_title"`
+			Title       string `json:"title"`
+			Evaluate    string `json:"evaluate"`
+			Cover       string `json:"cover"`
+			Episodes    []struct {
+				ID        int64   `json:"id"`
+				AID       int64   `json:"aid"`
+				BVID      string  `json:"bvid"`
+				CID       int64   `json:"cid"`
+				Title     string  `json:"title"`
+				LongTitle string  `json:"long_title"`
+				Cover     string  `json:"cover"`
+				Duration  float64 `json:"duration"`
+				PubTime   int64   `json:"pub_time"`
+				Link      string  `json:"link"`
+			} `json:"episodes"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(body, &season); err != nil {
+		return nil, fmt.Errorf("Bilibili refused the bangumi request")
+	}
+	if season.Code != 0 {
+		return nil, fmt.Errorf("Bilibili: %s", first(season.Message, "bangumi unavailable"))
+	}
+	res := season.Result
+	showTitle := first(res.Title, res.SeasonTitle)
+	if len(res.Episodes) == 0 {
+		return nil, ErrNoMedia
+	}
+	if kind == "ss" && len(res.Episodes) > 1 {
+		m := &media.Media{
+			ID:          "ss" + strconv.FormatInt(res.SeasonID, 10),
+			Site:        "Bilibili",
+			Extractor:   "bilibili",
+			Title:       showTitle,
+			Description: res.Evaluate,
+			Thumbnail:   strings.Replace(res.Cover, "http://", "https://", 1),
+			URL:         "https://www.bilibili.com/bangumi/play/ss" + idStr,
+			IsPlaylist:  true,
+		}
+		for _, ep := range res.Episodes {
+			epTitle := strings.TrimSpace(ep.Title + " " + ep.LongTitle)
+			link := ep.Link
+			if link == "" {
+				link = fmt.Sprintf("https://www.bilibili.com/bangumi/play/ep%d", ep.ID)
+			}
+			m.Entries = append(m.Entries, media.Entry{
+				URL:      link,
+				ID:       fmt.Sprintf("ep%d", ep.ID),
+				Title:    epTitle,
+				Duration: ep.Duration / 1000,
+			})
+		}
+		return m, nil
+	}
+
+	epID, _ := strconv.ParseInt(idStr, 10, 64)
+	ep := res.Episodes[0]
+	if kind == "ep" {
+		for _, e := range res.Episodes {
+			if e.ID == epID {
+				ep = e
+				break
+			}
+		}
+	}
+	epTitle := showTitle
+	if part := strings.TrimSpace(ep.Title + " " + ep.LongTitle); part != "" {
+		epTitle = showTitle + " - " + part
+	}
+	m := &media.Media{
+		ID:          fmt.Sprintf("ep%d", ep.ID),
+		Site:        "Bilibili",
+		Extractor:   "bilibili",
+		Title:       epTitle,
+		Description: res.Evaluate,
+		Thumbnail:   strings.Replace(first(ep.Cover, res.Cover), "http://", "https://", 1),
+		Duration:    ep.Duration / 1000,
+		URL:         fmt.Sprintf("https://www.bilibili.com/bangumi/play/ep%d", ep.ID),
+	}
+	if ep.PubTime > 0 {
+		m.Date = time.Unix(ep.PubTime, 0)
+	}
+
+	playParams := map[string]string{
+		"ep_id": strconv.FormatInt(ep.ID, 10),
+		"cid":   strconv.FormatInt(ep.CID, 10),
+		"fnval": "4048",
+		"fnver": "0",
+		"fourk": "1",
+		"qn":    "127",
+	}
+	pu := "https://api.bilibili.com/pgc/player/web/playurl?" + biliEncodeParams(playParams)
+	pb, _, err := netx.Get(ctx, client, pu, ref, 8<<20)
+	if err != nil {
+		return nil, err
+	}
+	var play struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Result  struct {
+			Dash struct {
+				Video []biliStream `json:"video"`
+				Audio []biliStream `json:"audio"`
+				Flac  *struct {
+					Audio *biliStream `json:"audio"`
+				} `json:"flac"`
+			} `json:"dash"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(pb, &play); err != nil {
+		return nil, fmt.Errorf("Bilibili refused the bangumi playback request")
+	}
+	if play.Code != 0 {
+		return nil, fmt.Errorf("Bilibili: %s", first(play.Message, "this episode may require a signed-in account or VIP"))
+	}
+	headers := map[string]string{"Referer": "https://www.bilibili.com/"}
+	streams := append(play.Result.Dash.Video, play.Result.Dash.Audio...)
+	if play.Result.Dash.Flac != nil && play.Result.Dash.Flac.Audio != nil {
+		streams = append(streams, *play.Result.Dash.Flac.Audio)
+	}
+	for _, s := range streams {
+		su := first(s.BaseURL, s.BaseURL2)
+		if su == "" {
+			continue
+		}
+		f := media.Format{ID: strconv.Itoa(s.ID), URL: su, Protocol: "https", Headers: headers, TBR: float64(s.Bandwidth) / 1000, Width: s.Width, Height: s.Height}
+		if strings.HasPrefix(s.MimeType, "audio") {
+			f.VCodec, f.ACodec, f.Ext, f.ABR = "none", s.Codecs, "m4a", f.TBR
+		} else {
+			f.VCodec, f.ACodec, f.Ext = s.Codecs, "none", "mp4"
+			f.FPS, _ = strconv.ParseFloat(s.FrameRate, 64)
+			f.ID += "-" + strings.SplitN(s.Codecs, ".", 2)[0]
+		}
+		m.Formats = append(m.Formats, f)
+	}
+	if len(m.Formats) == 0 {
+		return nil, ErrNoMedia
+	}
+	return m, nil
 }
 
 type biliStream struct {

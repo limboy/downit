@@ -6,6 +6,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +17,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"downit/internal/config"
 )
@@ -562,9 +565,16 @@ func Install(ctx context.Context, client *http.Client, progress func(done, total
 	}
 	defer os.Remove(tmp.Name())
 	defer tmp.Close()
+	hasher := sha256.New()
 	pr := &progressReader{r: resp.Body, total: resp.ContentLength, fn: progress}
-	if _, err := io.Copy(tmp, pr); err != nil {
+	if _, err := io.Copy(io.MultiWriter(tmp, hasher), pr); err != nil {
 		return "", err
+	}
+	gotSHA := hex.EncodeToString(hasher.Sum(nil))
+	if resp.Request != nil && resp.Request.URL != nil {
+		if err := verifyUpstreamSHA256(ctx, client, resp.Request.URL.String()+".sha256", gotSHA); err != nil {
+			return "", err
+		}
 	}
 	zr, err := zip.OpenReader(tmp.Name())
 	if err != nil {
@@ -610,6 +620,48 @@ func Remove() (bool, error) {
 		return false, nil
 	}
 	return err == nil, err
+}
+
+// verifyUpstreamSHA256 checks the downloaded archive against an upstream
+// .sha256 sidecar when the host provides one.
+func verifyUpstreamSHA256(ctx context.Context, client *http.Client, shaURL, gotHex string) error {
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, "GET", shaURL, nil)
+	if err != nil {
+		return nil
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return nil
+	}
+	return checkSHA256Text(gotHex, string(b))
+}
+
+func checkSHA256Text(gotHex, sidecar string) error {
+	fields := strings.Fields(strings.TrimSpace(sidecar))
+	if len(fields) == 0 {
+		return nil
+	}
+	want := strings.ToLower(fields[0])
+	if len(want) != 64 {
+		return nil
+	}
+	if _, err := hex.DecodeString(want); err != nil {
+		return nil
+	}
+	if !strings.EqualFold(gotHex, want) {
+		return fmt.Errorf("FFmpeg download failed SHA-256 verification (got %s, want %s)", gotHex[:12], want[:12])
+	}
+	return nil
 }
 
 type progressReader struct {

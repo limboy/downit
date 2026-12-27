@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"downit/internal/media"
 	"downit/internal/netx"
@@ -366,7 +367,7 @@ func youtubeVideo(ctx context.Context, x *Context, id string) (*media.Media, err
 		usedUA  = ytVisionUA
 		lastErr error
 	)
-	for _, prof := range ytClients {
+	for i, prof := range ytClients {
 		cand, cerr := ytPlayerAPI(ctx, x, prof, id, visitor)
 		if cerr != nil {
 			lastErr = cerr
@@ -374,6 +375,20 @@ func youtubeVideo(ctx context.Context, x *Context, id string) (*media.Media, err
 				return nil, ctx.Err()
 			}
 			continue
+		}
+		// YouTube's bot check on the primary client can be a brief hiccup;
+		// retry once after a short backoff before falling back to other clients.
+		if i == 0 && cand.PlayabilityStatus.Status != "OK" && strings.Contains(cand.PlayabilityStatus.Reason, "bot") {
+			t := time.NewTimer(time.Second)
+			select {
+			case <-t.C:
+			case <-ctx.Done():
+				t.Stop()
+				return nil, ctx.Err()
+			}
+			if retryCand, rerr := ytPlayerAPI(ctx, x, prof, id, visitor); rerr == nil {
+				cand = retryCand
+			}
 		}
 		p = cand
 		usedUA = prof.ua

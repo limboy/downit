@@ -124,6 +124,7 @@ type App struct {
 	jobSeq      atomic.Int64
 	sem         chan struct{}
 	semSize     int
+	limiter     *netx.Limiter
 	thumbs      map[string]*ui.Bitmap
 	thumbAsk    map[string]bool
 	toasts      []string
@@ -228,6 +229,8 @@ func Run(opts LaunchOptions) error {
 	a.subs, _ = store.Subscriptions()
 	a.refreshFFmpeg()
 	a.client = newHTTPClient()
+	rateBytes, _ := netx.ParseRate(s.Rate)
+	a.limiter = netx.NewDynamicLimiter(rateBytes)
 
 	if !mygo.App.RequestSingleInstanceLock() {
 		return nil // the running app comes to the front
@@ -630,6 +633,7 @@ func (a *App) startWithOptions(link string, opts core.Options, onDone func(core.
 
 	s := *a.settings // a copy: the window may change settings meanwhile
 	sem := a.sem
+	lim := a.limiter
 	rep := &reporter{a: a, job: j.id}
 	go func() {
 		if s.BrowserCookies && s.Cookies == "" && opts.CookieFile == "" && !opts.NoCookies {
@@ -646,6 +650,7 @@ func (a *App) startWithOptions(link string, opts core.Options, onDone func(core.
 			return
 		}
 		r.ShareLimit(sem)
+		r.ShareLimiter(lim)
 		r.Discard = j.discard
 		a.update(func() {
 			j.runner = r
@@ -1081,6 +1086,7 @@ func (a *App) checkSubs() {
 	subs := append([]store.Subscription(nil), a.subs...)
 	s := *a.settings
 	sem := a.sem
+	lim := a.limiter
 	go func() {
 		_, _, _ = syncBrowserCookies()
 		total := 0
@@ -1094,6 +1100,7 @@ func (a *App) checkSubs() {
 				continue
 			}
 			r.ShareLimit(sem)
+			r.ShareLimiter(lim)
 			r.Discard = j.discard
 			j.runner = r
 			a.update(func() {
@@ -1137,6 +1144,11 @@ func (a *App) checkSubsEvery(d time.Duration) {
 func (a *App) saveSettings() {
 	if err := a.settings.Save(); err != nil {
 		log.Println("settings:", err)
+	}
+	if a.limiter != nil {
+		if rateBytes, err := netx.ParseRate(a.settings.Rate); err == nil {
+			a.limiter.SetRate(rateBytes)
+		}
 	}
 	a.syncRuntimeState()
 }

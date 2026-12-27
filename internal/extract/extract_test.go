@@ -57,3 +57,62 @@ func TestParseDescriptionChapters(t *testing.T) {
 		t.Errorf("ch[2] = %+v", chs[2])
 	}
 }
+
+func TestRedditMatchAndParse(t *testing.T) {
+	for _, raw := range []string{
+		"https://www.reddit.com/r/golang/comments/abc123/my_video/",
+		"https://old.reddit.com/r/videos/comments/xyz999/clip",
+		"https://v.redd.it/abcd1234",
+		"https://redd.it/abc123",
+	} {
+		u, _ := url.Parse(raw)
+		if !redditSite.Match(u) {
+			t.Errorf("redditSite should match %s", raw)
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v/DASH_720.mp4":
+			w.Header().Set("Content-Type", "video/mp4")
+			w.Write([]byte("v"))
+		case "/v/DASH_AUDIO_128.mp4":
+			w.Header().Set("Content-Type", "audio/mp4")
+			w.Header().Set("Content-Length", "42")
+			w.Write([]byte("a"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	sample := `[{"data":{"children":[{"data":{"id":"abc123","title":"Cool Clip","author":"alice","permalink":"/r/test/comments/abc123/cool/","created_utc":1700000000,"crosspost_parent_list":[{"secure_media":{"reddit_video":{"fallback_url":"` + srv.URL + `/v/DASH_720.mp4","width":1280,"height":720,"duration":15}}}]}}]}}]`
+	p, err := parseRedditPostJSON([]byte(sample))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pageURL, _ := url.Parse("https://www.reddit.com/r/test/comments/abc123/cool/")
+	m, err := buildRedditMedia(context.Background(), &Context{Client: srv.Client()}, p, pageURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Title != "Cool Clip" || len(m.Formats) != 2 {
+		t.Fatalf("unexpected reddit media: title=%q formats=%+v", m.Title, m.Formats)
+	}
+	if m.Formats[1].VCodec != "none" || m.Formats[1].ACodec != "mp4a" {
+		t.Errorf("expected audio companion track, got %+v", m.Formats[1])
+	}
+}
+
+func TestBilibiliBangumiMatch(t *testing.T) {
+	for _, raw := range []string{
+		"https://www.bilibili.com/bangumi/play/ep123456",
+		"https://www.bilibili.com/bangumi/play/ss42000",
+		"https://www.bilibili.com/video/BV1xx411c7mD",
+	} {
+		u, _ := url.Parse(raw)
+		if !bilibiliSite.Match(u) {
+			t.Errorf("bilibiliSite should match %s", raw)
+		}
+	}
+}

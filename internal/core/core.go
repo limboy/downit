@@ -264,6 +264,14 @@ func (r *Runner) ShareLimit(sem chan struct{}) {
 	}
 }
 
+// ShareLimiter makes this runner share a global bandwidth limiter across all
+// concurrent runners, unless this runner has an explicit per-call --rate.
+func (r *Runner) ShareLimiter(lim *netx.Limiter) {
+	if lim != nil && r.O.Rate == "" {
+		r.limiter = lim
+	}
+}
+
 // FFmpeg returns the FFmpeg in use, "" if none.
 func (r *Runner) FFmpeg() string { return r.ffmpeg }
 

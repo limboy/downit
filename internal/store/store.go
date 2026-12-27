@@ -42,7 +42,79 @@ type Subscription struct {
 	Seen        []string  `json:"seen"`
 }
 
-var mu sync.Mutex
+var (
+	mu       sync.Mutex
+	libMu    sync.RWMutex
+	libCache struct {
+		path    string
+		modTime time.Time
+		size    int64
+		items   []Download
+		doneIdx map[string]int
+	}
+)
+
+func doneKey(site, id, quality string) string {
+	return strings.ToLower(site) + "\x00" + id + "\x00" + quality
+}
+
+func buildDoneIndex(all []Download) map[string]int {
+	idx := make(map[string]int, len(all))
+	for i, d := range all {
+		if d.Status == "done" && !d.Partial && d.ID != "" {
+			idx[doneKey(d.Site, d.ID, d.Quality)] = i
+		}
+	}
+	return idx
+}
+
+func updateLibCache(path string, all []Download) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return
+	}
+	cp := append([]Download(nil), all...)
+	libMu.Lock()
+	libCache.path = path
+	libCache.modTime = fi.ModTime()
+	libCache.size = fi.Size()
+	libCache.items = cp
+	libCache.doneIdx = buildDoneIndex(cp)
+	libMu.Unlock()
+}
+
+func loadLibraryCached() ([]Download, map[string]int, error) {
+	path := config.File("library.json")
+	fi, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	libMu.RLock()
+	if libCache.path == path && libCache.modTime.Equal(fi.ModTime()) && libCache.size == fi.Size() {
+		items := libCache.items
+		idx := libCache.doneIdx
+		libMu.RUnlock()
+		return items, idx, nil
+	}
+	libMu.RUnlock()
+
+	var all []Download
+	if err := read("library.json", &all); err != nil {
+		return nil, nil, err
+	}
+	idx := buildDoneIndex(all)
+	libMu.Lock()
+	libCache.path = path
+	libCache.modTime = fi.ModTime()
+	libCache.size = fi.Size()
+	libCache.items = all
+	libCache.doneIdx = idx
+	libMu.Unlock()
+	return all, idx, nil
+}
 
 // lock serialises writers across processes with an OS file lock.
 func lock(name string) (func(), error) {
@@ -71,9 +143,11 @@ func read(name string, v any) error {
 
 // Downloads returns the library, oldest first.
 func Downloads() ([]Download, error) {
-	var d []Download
-	err := read("library.json", &d)
-	return d, err
+	all, _, err := loadLibraryCached()
+	if err != nil || len(all) == 0 {
+		return nil, err
+	}
+	return append([]Download(nil), all...), nil
 }
 
 // AddDownload appends to the library.
@@ -91,7 +165,12 @@ func AddDownload(d Download) error {
 		d.Time = time.Now()
 	}
 	all = append(all, d)
-	return config.WriteJSON(config.File("library.json"), all)
+	path := config.File("library.json")
+	if err := config.WriteJSON(path, all); err != nil {
+		return err
+	}
+	updateLibCache(path, all)
+	return nil
 }
 
 // TouchDownload updates the title, thumb and URL of a done record whose
@@ -119,7 +198,12 @@ func TouchDownload(path, title, thumb string) error {
 			if thumb != "" {
 				d.Thumb = thumb
 			}
-			return config.WriteJSON(config.File("library.json"), all)
+			libPath := config.File("library.json")
+			if err := config.WriteJSON(libPath, all); err != nil {
+				return err
+			}
+			updateLibCache(libPath, all)
+			return nil
 		}
 	}
 	return nil
@@ -144,7 +228,12 @@ func ClearDownloads(onlyFailed bool) (int, error) {
 		}
 	}
 	n := len(all) - len(keep)
-	return n, config.WriteJSON(config.File("library.json"), keep)
+	libPath := config.File("library.json")
+	if err := config.WriteJSON(libPath, keep); err != nil {
+		return n, err
+	}
+	updateLibCache(libPath, keep)
+	return n, nil
 }
 
 // RemoveWhere removes the library entries fn picks; files stay.
@@ -168,7 +257,12 @@ func RemoveWhere(fn func(Download) bool) (int, error) {
 	if n == 0 {
 		return 0, nil
 	}
-	return n, config.WriteJSON(config.File("library.json"), keep)
+	libPath := config.File("library.json")
+	if err := config.WriteJSON(libPath, keep); err != nil {
+		return n, err
+	}
+	updateLibCache(libPath, keep)
+	return n, nil
 }
 
 // FindDone returns a finished download of the same item whose file still exists.
@@ -176,7 +270,16 @@ func FindDone(site, id, quality string) *Download {
 	if id == "" {
 		return nil
 	}
-	all, _ := Downloads()
+	all, idx, err := loadLibraryCached()
+	if err != nil || len(all) == 0 {
+		return nil
+	}
+	if i, ok := idx[doneKey(site, id, quality)]; ok && i < len(all) {
+		d := all[i]
+		if _, err := os.Stat(d.Path); err == nil {
+			return &d
+		}
+	}
 	for i := len(all) - 1; i >= 0; i-- {
 		d := all[i]
 		if d.Status == "done" && !d.Partial && d.ID == id && strings.EqualFold(d.Site, site) && d.Quality == quality {
