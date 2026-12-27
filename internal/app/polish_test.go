@@ -489,3 +489,79 @@ func TestSmallestWindow(t *testing.T) {
 	tt = ui.NewTester(a.view, w, h)
 	inside(tt, "Download (1)")
 }
+
+func TestSidebarToggle(t *testing.T) {
+	a := newTestApp(t)
+	bar := ui.TitleBar{Height: 66, Left: 80, Bottom: 33}
+	tt := ui.NewTester(a.view, 700, 440)
+	tt.SetTitleBar(bar)
+	tt.Frame()
+
+	hide, ok := tt.Access("Hide Sidebar")
+	if !ok {
+		t.Fatalf("Hide Sidebar button missing")
+	}
+	if hide.Bounds.X < bar.Left {
+		t.Errorf("toggle %+v overlaps traffic lights (left=%v)", hide.Bounds, bar.Left)
+	}
+	toggleCY := hide.Bounds.Y + hide.Bounds.H/2
+	lightsCY := bar.Bottom - 7
+	if d := toggleCY - lightsCY; d < -1 || d > 1 {
+		t.Errorf("toggle center y=%v does not align with traffic lights center y=%v", toggleCY, lightsCY)
+	}
+	if tt.HasText("Downit") {
+		t.Errorf("Downit section title should be removed from sidebar")
+	}
+	if !tt.HasText("Subscriptions") {
+		t.Fatalf("sidebar missing before toggle: %q", tt.Texts())
+	}
+
+	if err := tt.Click("Hide Sidebar"); err != nil {
+		t.Fatalf("click Hide Sidebar: %v", err)
+	}
+	tt.Advance(sidebarAnimDur / 2)
+	if a.sidebarShown <= 0 || a.sidebarShown >= 1 {
+		t.Errorf("expected sidebar mid-animation, got shown=%v", a.sidebarShown)
+	}
+	tt.Advance(sidebarAnimDur)
+	if !a.sidebarHidden || a.sidebarShown != 0 || tt.HasText("Subscriptions") {
+		t.Fatalf("sidebar still visible after hide: hidden=%v shown=%v texts=%q", a.sidebarHidden, a.sidebarShown, tt.Texts())
+	}
+
+	show, ok := tt.Access("Show Sidebar")
+	if !ok {
+		t.Fatalf("Show Sidebar button missing")
+	}
+	if show.Bounds != hide.Bounds {
+		t.Errorf("toggle moved when collapsing: %+v -> %+v", hide.Bounds, show.Bounds)
+	}
+	minContentX := show.Bounds.X + show.Bounds.W
+
+	// On every page, header controls/titles clear both the traffic lights and the toggle button.
+	for _, tc := range []struct {
+		page, name string
+	}{
+		{"downloads", "Link"},
+		{"browser", "Back"},
+		{"subs", "Subscriptions"},
+		{"settings", "Settings"},
+	} {
+		a.page = tc.page
+		tt.Frame()
+		el, ok := tt.Access(tc.name)
+		if !ok {
+			t.Fatalf("%s: %q missing", tc.page, tc.name)
+		}
+		if el.Bounds.X < minContentX {
+			t.Errorf("%s: %q at x=%v overlaps toggle ending at %v", tc.page, tc.name, el.Bounds.X, minContentX)
+		}
+	}
+
+	if err := tt.Click("Show Sidebar"); err != nil {
+		t.Fatalf("click Show Sidebar: %v", err)
+	}
+	tt.Advance(sidebarAnimDur + 50*time.Millisecond)
+	if a.sidebarHidden || a.sidebarShown != 1 || !tt.HasText("Downloads") {
+		t.Fatalf("sidebar missing after show: hidden=%v shown=%v texts=%q", a.sidebarHidden, a.sidebarShown, tt.Texts())
+	}
+}

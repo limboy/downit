@@ -113,8 +113,10 @@ type App struct {
 	winNow   atomic.Pointer[mygo.Window] // win, for other goroutines
 	settings *config.Settings
 
-	page     string // "downloads", "browser", "subs", "settings"
-	link     string
+	page          string // "downloads", "browser", "subs", "settings"
+	sidebarHidden bool
+	sidebarShown  float32
+	link          string
 	audioIdx int // 0 video, 1 audio
 	quality  string
 
@@ -393,6 +395,13 @@ func (a *App) buildMenu() *mygo.Menu {
 				}
 			}},
 			mygo.Separator(),
+			{Label: "Toggle Sidebar", Accelerator: toggleSidebarShortcut(), Click: func(*mygo.MenuItem, *mygo.Window) {
+				a.openWindow()
+				a.sidebarHidden = !a.sidebarHidden
+				if a.win != nil {
+					a.win.Invalidate()
+				}
+			}},
 			{Role: mygo.RoleToggleFullScreen},
 		}},
 		{Role: mygo.RoleWindowMenu},

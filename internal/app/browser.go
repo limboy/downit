@@ -736,8 +736,9 @@ func readPageInfo(p *mygo.Page) pageInfo {
 
 func (a *App) browserView(c *ui.Context) {
 	t := c.Theme()
+	bar := c.TitleBar()
 	// Navigation & download bar.
-	ui.Row(c).Gap(6).Padding(10, 14).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
+	ui.Row(c).Gap(6).Padding(10, 14, 10, a.headerLeftPad(bar, 14)).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).DragWindow().Children(func() {
 		if a.iconButtonEl(c, "b-back", icBack, "Back").Disabled(!a.browserCanBack).Clicked() {
 			if a.browser != nil {
 				a.browser.Page().GoBack()

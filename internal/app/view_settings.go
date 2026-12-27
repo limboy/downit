@@ -15,9 +15,9 @@ import (
 	"downit/internal/netx"
 )
 
-func pageTitle(c *ui.Context, title, subtitle string) {
+func (a *App) pageTitle(c *ui.Context, title, subtitle string) {
 	t := c.Theme()
-	ui.Column(c).Gap(2).Padding(16, 20, 12, 20).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).DragWindow().Children(func() {
+	ui.Column(c).Gap(2).Padding(16, 20, 12, a.headerLeftPad(c.TitleBar(), 20)).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).DragWindow().Children(func() {
 		ui.Text(c, title).FontSize(18).Bold()
 		if subtitle != "" {
 			ui.Text(c, subtitle).FontSize(12).TextColor(t.TextMuted)
@@ -30,7 +30,7 @@ func (a *App) settingsView(c *ui.Context) {
 	s := a.settings
 	before := *s
 	changed := false
-	pageTitle(c, "Settings", "Shared with the downit command, and kept in "+tildePath(config.Dir()))
+	a.pageTitle(c, "Settings", "Shared with the downit command, and kept in "+tildePath(config.Dir()))
 
 	ui.Scroll(c.Key("settings")).Grow(1).Children(func() {
 		ui.Column(c).Padding(20, 24).Gap(22).MaxWidth(680).Children(func() {
@@ -284,7 +284,7 @@ func (a *App) subsView(c *ui.Context) {
 	if !a.lastCheck.IsZero() {
 		sub += " Last checked " + a.lastCheck.Format("15:04") + "."
 	}
-	pageTitle(c, "Subscriptions", sub)
+	a.pageTitle(c, "Subscriptions", sub)
 	ui.Row(c).Gap(8).Padding(12, 20).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
 		in := ui.TextInput(c.Key("sublink"), &a.subLink).Placeholder("A channel or playlist link").Label("Subscribe to").Grow(1).Disabled(a.subBusy)
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {

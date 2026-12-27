@@ -3,8 +3,10 @@ package app
 import (
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -12,6 +14,45 @@ import (
 	"downit/internal/extract"
 	dui "downit/internal/ui"
 )
+
+const (
+	sidebarWidth      = 200
+	sidebarToggleSize = 28
+	sidebarAnimDur    = 220 * time.Millisecond
+)
+
+func toggleSidebarShortcut() string {
+	if runtime.GOOS == "darwin" {
+		return "Ctrl+Cmd+S"
+	}
+	return "Ctrl+Alt+S"
+}
+
+// sidebarToggleTop centers the toggle button on the traffic lights when
+// present (macOS places them near bar.Bottom, independent of bar.Height,
+// which is taller under newer toolbars), and otherwise centers it on the
+// 50px header bar.
+func sidebarToggleTop(bar ui.TitleBar) float32 {
+	const trafficLightHeight = 14
+	centerY := float32(25)
+	if bar.Bottom > 0 {
+		centerY = bar.Bottom - trafficLightHeight/2
+	}
+	return max(0, centerY-sidebarToggleSize/2)
+}
+
+// sidebarTopSpace reserves room above the sidebar items for the window
+// controls and toggle button.
+func sidebarTopSpace(bar ui.TitleBar) float32 {
+	return max(bar.Bottom, sidebarToggleTop(bar)+sidebarToggleSize)
+}
+
+// headerLeftPad leaves room for window controls and the sidebar toggle button,
+// interpolating smoothly as the sidebar collapses or expands.
+func (a *App) headerLeftPad(bar ui.TitleBar, base float32) float32 {
+	collapsed := max(base, bar.Left+8+sidebarToggleSize+8)
+	return collapsed + (base-collapsed)*a.sidebarShown
+}
 
 // view builds the window: a sidebar of pages and the page chosen.
 func (a *App) view(c *ui.Context) {
@@ -40,32 +81,42 @@ func (a *App) view(c *ui.Context) {
 	}
 
 	bar := c.TitleBar()
-	ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
-		ui.Column(c).Width(200).Background(t.Surface).BorderWidth(0, 1, 0, 0).BorderColor(t.Border).Children(func() {
-			if bar.Bottom > 0 {
-				ui.Box(c).Height(bar.Bottom).DragWindow()
-			}
-			ui.Sidebar(c, &a.page, func() {
-				ui.SidebarSection(c, "Downit", nil, func() {
-					ui.SidebarItem(c, "downloads", icDownload, "Downloads").Children(func() {
-						if n := a.activeCount(); n > 0 {
-							ui.Badge(c, fmt.Sprint(n))
-						}
-					})
-					ui.SidebarItem(c, "browser", icGlobe, "Browser").Children(func() {
-						if n := len(a.visibleStreams()); n > 0 {
-							ui.Badge(c, fmt.Sprint(n))
-						}
-					})
-					ui.SidebarItem(c, "subs", icSubs, "Subscriptions").Children(func() {
-						if len(a.subs) > 0 {
-							ui.Badge(c, fmt.Sprint(len(a.subs)))
-						}
-					})
-					ui.SidebarItem(c, "settings", icSettings, "Settings")
+	toggleTop := sidebarToggleTop(bar)
+	topSpace := sidebarTopSpace(bar)
+	row := ui.Row(c).Fill().AlignItems(ui.Stretch)
+	target := float32(1)
+	if a.sidebarHidden {
+		target = 0
+	}
+	shown := row.Animate("sidebar", target, sidebarAnimDur)
+	a.sidebarShown = shown
+	row.Children(func() {
+		if w := sidebarWidth * shown; w > 0 {
+			ui.Row(c).Width(w).Shrink(0).AlignItems(ui.Stretch).Clip().Children(func() {
+				ui.Column(c).Width(sidebarWidth).Shrink(0).Margin(0, 0, 0, w-sidebarWidth).Background(t.Surface).Children(func() {
+					ui.Box(c).Height(topSpace).Shrink(0).DragWindow()
+					ui.Sidebar(c, &a.page, func() {
+						ui.SidebarItem(c, "downloads", icDownload, "Downloads").Children(func() {
+							if n := a.activeCount(); n > 0 {
+								ui.Badge(c, fmt.Sprint(n))
+							}
+						})
+						ui.SidebarItem(c, "browser", icGlobe, "Browser").Children(func() {
+							if n := len(a.visibleStreams()); n > 0 {
+								ui.Badge(c, fmt.Sprint(n))
+							}
+						})
+						ui.SidebarItem(c, "subs", icSubs, "Subscriptions").Children(func() {
+							if len(a.subs) > 0 {
+								ui.Badge(c, fmt.Sprint(len(a.subs)))
+							}
+						})
+						ui.SidebarItem(c, "settings", icSettings, "Settings")
+					}).Grow(1)
 				})
-			}).Grow(1)
-		})
+			})
+			ui.Box(c).Width(1).Background(t.Border)
+		}
 
 		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
 			switch a.page {
@@ -80,6 +131,21 @@ func (a *App) view(c *ui.Context) {
 			}
 		})
 	})
+
+	label := "Hide Sidebar"
+	if a.sidebarHidden {
+		label = "Show Sidebar"
+	}
+	hint := " (⌃⌘S)"
+	if runtime.GOOS != "darwin" {
+		hint = " (Ctrl+Alt+S)"
+	}
+	toggle := a.iconButtonEl(c, "toggle-sidebar", icSidebar, label).
+		Absolute().Left(bar.Left + 8).Top(toggleTop).
+		Tooltip(label + hint).Expanded(!a.sidebarHidden)
+	if toggle.Clicked() {
+		a.sidebarHidden = !a.sidebarHidden
+	}
 
 	a.inspectModal(c)
 	a.errorDetailsModal(c)
@@ -116,9 +182,10 @@ func (a *App) visibleItems() []*item {
 
 func (a *App) downloadsView(c *ui.Context) {
 	t := c.Theme()
+	bar := c.TitleBar()
 	// The link field and the choices for what to download.
 	// In a narrow window the choices go on a line of their own.
-	ui.Row(c).Wrap().Gap(8).Padding(14, 16).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).DragWindow().Children(func() {
+	ui.Row(c).Wrap().Gap(8).Padding(10, 16, 10, a.headerLeftPad(bar, 16)).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).DragWindow().Children(func() {
 		in := ui.TextInput(c.Key("link"), &a.link).Placeholder("Paste a link…").Label("Link").Grow(1).Basis(220).MinWidth(220)
 		if a.focusLink {
 			a.focusLink = false
