@@ -2,6 +2,11 @@
 
 Each version's section is also its release notes, on GitHub and in the app's update window.
 
+## 0.1.2
+
+- **Higher Bilibili stream quality.** When Bilibili's standard endpoint caps unauthenticated playback at 480P even though higher tiers are available, Downit retries with `try_look=1` to unlock up to 1080P.
+- **Fixes Bilibili cookie scoping.** Cookies copied to the Bilibili API client are now scoped to `.bilibili.com` so `api.bilibili.com` receives them instead of keeping them host-only on `www.bilibili.com`.
+
 ## 0.1.1
 
 - **Finds the FFmpeg you already have.** The app said FFmpeg wasn't installed when it came from Homebrew or MacPorts, because apps opened from Finder or the Dock don't see your shell's `PATH`. Downit now looks in their folders too.
