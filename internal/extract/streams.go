@@ -152,6 +152,7 @@ var kickSite = Site{
 var (
 	reBiliVideo   = regexp.MustCompile(`^/(?:video|s/video)/(BV[0-9A-Za-z]{10}|av\d+)`)
 	reBiliBangumi = regexp.MustCompile(`^/bangumi/play/(ep|ss)(\d+)`)
+	biliAPIBase   = "https://api.bilibili.com"
 )
 
 var bilibiliSite = Site{
@@ -170,13 +171,7 @@ func extractBilibili(ctx context.Context, x *Context, u *url.URL) (*media.Media,
 	client := *x.Client
 	client.Jar = jar
 	home, _ := url.Parse("https://www.bilibili.com/")
-	hasUserCookies := false
-	if x.Client.Jar != nil {
-		if cs := x.Client.Jar.Cookies(home); len(cs) > 0 {
-			hasUserCookies = true
-			jar.SetCookies(home, cs)
-		}
-	}
+	hasUserCookies := biliCopyCookies(jar, x.Client.Jar, home)
 	biliApplyCachedBuvid(jar, home)
 	if !hasUserCookies && !biliHasBuvid(jar, home) {
 		if _, _, err := netx.Get(ctx, &client, "https://www.bilibili.com/", nil, 2<<20); err != nil {
@@ -238,7 +233,7 @@ func extractBilibili(ctx context.Context, x *Context, u *url.URL) (*media.Media,
 			} `json:"pages"`
 		} `json:"data"`
 	}
-	body, _, err := netx.Get(ctx, &client, "https://api.bilibili.com/x/web-interface/view?"+q, ref, 4<<20)
+	body, _, err := netx.Get(ctx, &client, biliAPIBase+"/x/web-interface/view?"+q, ref, 4<<20)
 	if err != nil {
 		var se *netx.StatusError
 		if asStatusErr(err, &se) && se.Code == 412 {
@@ -246,7 +241,7 @@ func extractBilibili(ctx context.Context, x *Context, u *url.URL) (*media.Media,
 			client.Jar = cleanJar
 			_, _, _ = netx.Get(ctx, &client, "https://www.bilibili.com/", nil, 2<<20)
 			biliEnsureBuvid(ctx, &client, home, ref)
-			body, _, err = netx.Get(ctx, &client, "https://api.bilibili.com/x/web-interface/view?"+q, ref, 4<<20)
+			body, _, err = netx.Get(ctx, &client, biliAPIBase+"/x/web-interface/view?"+q, ref, 4<<20)
 		}
 	}
 	if err != nil {
@@ -283,19 +278,7 @@ func extractBilibili(ctx context.Context, x *Context, u *url.URL) (*media.Media,
 			base.URL += "?p=" + strconv.Itoa(p.Page)
 		}
 	}
-	var play struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-		Data    struct {
-			Dash struct {
-				Video []biliStream `json:"video"`
-				Audio []biliStream `json:"audio"`
-				Flac  *struct {
-					Audio *biliStream `json:"audio"`
-				} `json:"flac"`
-			} `json:"dash"`
-		} `json:"data"`
-	}
+	var play biliPlayResp
 	mixinKey := biliWBIKey(ctx, &client, ref)
 	playParams := map[string]string{
 		"bvid":  d.BVID,
@@ -305,9 +288,9 @@ func extractBilibili(ctx context.Context, x *Context, u *url.URL) (*media.Media,
 		"fourk": "1",
 		"qn":    "127",
 	}
-	pu := "https://api.bilibili.com/x/player/playurl?" + biliEncodeParams(playParams)
+	pu := biliAPIBase + "/x/player/playurl?" + biliEncodeParams(playParams)
 	if mixinKey != "" {
-		pu = "https://api.bilibili.com/x/player/wbi/playurl?" + biliSignWBI(playParams, mixinKey)
+		pu = biliAPIBase + "/x/player/wbi/playurl?" + biliSignWBI(playParams, mixinKey)
 	}
 	pb, _, err := netx.Get(ctx, &client, pu, ref, 8<<20)
 	if err != nil {
@@ -322,9 +305,9 @@ func extractBilibili(ctx context.Context, x *Context, u *url.URL) (*media.Media,
 			biliEnsureBuvid(ctx, &cleanClient, home, ref)
 			mk := biliWBIKey(ctx, &cleanClient, ref)
 			if mk != "" {
-				pu = "https://api.bilibili.com/x/player/wbi/playurl?" + biliSignWBI(playParams, mk)
+				pu = biliAPIBase + "/x/player/wbi/playurl?" + biliSignWBI(playParams, mk)
 			} else {
-				pu = "https://api.bilibili.com/x/player/playurl?" + biliEncodeParams(playParams)
+				pu = biliAPIBase + "/x/player/playurl?" + biliEncodeParams(playParams)
 			}
 			pb, _, err = netx.Get(ctx, &cleanClient, pu, ref, 8<<20)
 			if err == nil {
@@ -341,6 +324,29 @@ func extractBilibili(ctx context.Context, x *Context, u *url.URL) (*media.Media,
 	}
 	if play.Code != 0 {
 		return nil, fmt.Errorf("Bilibili: %s", play.Message)
+	}
+	// Unauthenticated /x/player/wbi/playurl caps streams at 480P (qn=32) even when
+	// higher tiers exist. When accept_quality advertises a higher tier, retry via
+	// /x/player/playurl with try_look=1, which unlocks up to 1080P (qn=80).
+	if maxGot := biliMaxStreamQN(play.Data.Dash.Video); maxGot < 80 && biliMaxAcceptQN(play.Data.AcceptQuality) > maxGot {
+		tryParams := make(map[string]string, len(playParams)+1)
+		for k, v := range playParams {
+			tryParams[k] = v
+		}
+		tryParams["try_look"] = "1"
+		tryURL := biliAPIBase + "/x/player/playurl?" + biliEncodeParams(tryParams)
+		if tb, _, terr := netx.Get(ctx, &client, tryURL, ref, 8<<20); terr == nil {
+			var alt biliPlayResp
+			if json.Unmarshal(tb, &alt) == nil && alt.Code == 0 && biliMaxStreamQN(alt.Data.Dash.Video) > maxGot {
+				if len(alt.Data.Dash.Audio) == 0 {
+					alt.Data.Dash.Audio = play.Data.Dash.Audio
+				}
+				if alt.Data.Dash.Flac == nil {
+					alt.Data.Dash.Flac = play.Data.Dash.Flac
+				}
+				play = alt
+			}
+		}
 	}
 	headers := map[string]string{"Referer": "https://www.bilibili.com/"}
 	streams := append(play.Data.Dash.Video, play.Data.Dash.Audio...)
@@ -370,9 +376,9 @@ func extractBilibili(ctx context.Context, x *Context, u *url.URL) (*media.Media,
 		"bvid": d.BVID,
 		"cid":  strconv.FormatInt(cid, 10),
 	}
-	subURL := "https://api.bilibili.com/x/player/wbi/v2?" + biliEncodeParams(subParams)
+	subURL := biliAPIBase + "/x/player/wbi/v2?" + biliEncodeParams(subParams)
 	if mixinKey != "" {
-		subURL = "https://api.bilibili.com/x/player/wbi/v2?" + biliSignWBI(subParams, mixinKey)
+		subURL = biliAPIBase + "/x/player/wbi/v2?" + biliSignWBI(subParams, mixinKey)
 	}
 	if sb, _, serr := netx.Get(ctx, &client, subURL, ref, 2<<20); serr == nil {
 		var pv2 struct {
@@ -565,6 +571,79 @@ func extractBilibiliBangumi(ctx context.Context, client *http.Client, ref map[st
 	return m, nil
 }
 
+type biliPlayResp struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Data    struct {
+		AcceptQuality []int `json:"accept_quality"`
+		Dash          struct {
+			Video []biliStream `json:"video"`
+			Audio []biliStream `json:"audio"`
+			Flac  *struct {
+				Audio *biliStream `json:"audio"`
+			} `json:"flac"`
+		} `json:"dash"`
+	} `json:"data"`
+}
+
+func biliCopyCookies(dst, src http.CookieJar, home *url.URL) bool {
+	if dst == nil || src == nil {
+		return false
+	}
+	apiURL, _ := url.Parse("https://api.bilibili.com/")
+	seen := map[string]*http.Cookie{}
+	// Prefer cookies already scoped for api.bilibili.com, then fill from www.bilibili.com.
+	// cookiejar.Jar.Cookies strips Domain/Path, so re-scope them to .bilibili.com
+	// instead of letting dst.SetCookies(home, ...) make them host-only on www.bilibili.com.
+	for _, u := range []*url.URL{apiURL, home} {
+		for _, c := range src.Cookies(u) {
+			if c.Name == "" {
+				continue
+			}
+			if _, ok := seen[c.Name]; !ok {
+				seen[c.Name] = &http.Cookie{
+					Name:   c.Name,
+					Value:  c.Value,
+					Path:   "/",
+					Domain: ".bilibili.com",
+				}
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return false
+	}
+	cs := make([]*http.Cookie, 0, len(seen))
+	for _, c := range seen {
+		cs = append(cs, c)
+	}
+	dst.SetCookies(home, cs)
+	return true
+}
+
+func biliMaxStreamQN(streams []biliStream) int {
+	best := 0
+	for _, s := range streams {
+		if first(s.BaseURL, s.BaseURL2) == "" {
+			continue
+		}
+		if s.ID > best {
+			best = s.ID
+		}
+	}
+	return best
+}
+
+func biliMaxAcceptQN(accept []int) int {
+	best := 0
+	for _, q := range accept {
+		if q > best {
+			best = q
+		}
+	}
+	return best
+}
+
 type biliStream struct {
 	ID        int    `json:"id"`
 	BaseURL   string `json:"baseUrl"`
@@ -656,7 +735,7 @@ func biliEnsureBuvid(ctx context.Context, client *http.Client, home *url.URL, re
 	if biliHasBuvid(client.Jar, home) {
 		return
 	}
-	sb, _, err := netx.Get(ctx, client, "https://api.bilibili.com/x/frontend/finger/spi", ref, 1<<20)
+	sb, _, err := netx.Get(ctx, client, biliAPIBase+"/x/frontend/finger/spi", ref, 1<<20)
 	if err != nil {
 		return
 	}
@@ -689,7 +768,7 @@ func biliWBIKey(ctx context.Context, client *http.Client, ref map[string]string)
 		return k
 	}
 	biliCache.Unlock()
-	nb, _, err := netx.Get(ctx, client, "https://api.bilibili.com/x/web-interface/nav", ref, 2<<20)
+	nb, _, err := netx.Get(ctx, client, biliAPIBase+"/x/web-interface/nav", ref, 2<<20)
 	if err != nil {
 		return ""
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"testing"
@@ -115,6 +116,108 @@ func TestBilibiliBangumiMatch(t *testing.T) {
 		if !bilibiliSite.Match(u) {
 			t.Errorf("bilibiliSite should match %s", raw)
 		}
+	}
+}
+
+func TestBilibiliCopyCookies(t *testing.T) {
+	src, _ := cookiejar.New(nil)
+	dst, _ := cookiejar.New(nil)
+	home, _ := url.Parse("https://www.bilibili.com/")
+	apiU, _ := url.Parse("https://api.bilibili.com/")
+	src.SetCookies(home, []*http.Cookie{
+		{Name: "SESSDATA", Value: "secret", Path: "/", Domain: ".bilibili.com"},
+		{Name: "bili_jct", Value: "csrf", Path: "/", Domain: ".bilibili.com"},
+	})
+
+	if !biliCopyCookies(dst, src, home) {
+		t.Fatal("biliCopyCookies returned false, want true")
+	}
+	gotAPI := map[string]string{}
+	for _, c := range dst.Cookies(apiU) {
+		gotAPI[c.Name] = c.Value
+	}
+	if gotAPI["SESSDATA"] != "secret" || gotAPI["bili_jct"] != "csrf" {
+		t.Fatalf("api.bilibili.com cookies = %v, want SESSDATA and bili_jct", gotAPI)
+	}
+}
+
+func TestBilibiliTryLookUpgrade(t *testing.T) {
+	biliInvalidateCache()
+	defer biliInvalidateCache()
+
+	tryLookCalls := 0
+	wbiReturns80 := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/x/web-interface/view":
+			w.Write([]byte(`{"code":0,"data":{"bvid":"BV1uPCvzzEGC","title":"Wide Video","cid":12345,"duration":60,"owner":{"name":"Author"}}}`))
+		case "/x/web-interface/nav":
+			w.Write([]byte(`{"code":0,"data":{"wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/0123456789abcdef0123456789abcdef.png","sub_url":"https://i0.hdslb.com/bfs/wbi/fedcba9876543210fedcba9876543210.png"}}}`))
+		case "/x/player/wbi/playurl":
+			if wbiReturns80 {
+				w.Write([]byte(`{"code":0,"data":{"accept_quality":[112,80,64,32,16],"dash":{"video":[{"id":80,"baseUrl":"https://cdn.example/80.m4s","bandwidth":500000,"mimeType":"video/mp4","codecs":"avc1.640033","width":1920,"height":822,"frameRate":"25"}],"audio":[{"id":30280,"baseUrl":"https://cdn.example/a.m4s","bandwidth":190000,"mimeType":"audio/mp4","codecs":"mp4a.40.2"}]}}}`))
+				return
+			}
+			w.Write([]byte(`{"code":0,"data":{"accept_quality":[112,80,64,32,16],"dash":{"video":[{"id":32,"baseUrl":"https://cdn.example/32.m4s","bandwidth":134000,"mimeType":"video/mp4","codecs":"avc1.640033","width":854,"height":366,"frameRate":"25"}],"audio":[{"id":30280,"baseUrl":"https://cdn.example/a.m4s","bandwidth":190000,"mimeType":"audio/mp4","codecs":"mp4a.40.2"}]}}}`))
+		case "/x/player/playurl":
+			if r.URL.Query().Get("try_look") == "1" {
+				tryLookCalls++
+				w.Write([]byte(`{"code":0,"data":{"accept_quality":[112,80,64,32,16],"dash":{"video":[{"id":80,"baseUrl":"https://cdn.example/80.m4s","bandwidth":500000,"mimeType":"video/mp4","codecs":"avc1.640033","width":1920,"height":822,"frameRate":"25"},{"id":32,"baseUrl":"https://cdn.example/32.m4s","bandwidth":134000,"mimeType":"video/mp4","codecs":"avc1.640033","width":854,"height":366,"frameRate":"25"}],"audio":[{"id":30280,"baseUrl":"https://cdn.example/a.m4s","bandwidth":190000,"mimeType":"audio/mp4","codecs":"mp4a.40.2"}]}}}`))
+				return
+			}
+			http.NotFound(w, r)
+		case "/x/player/wbi/v2":
+			w.Write([]byte(`{"code":0,"data":{"subtitle":{"subtitles":[]}}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	prevBase := biliAPIBase
+	biliAPIBase = srv.URL
+	defer func() { biliAPIBase = prevBase }()
+
+	jar, _ := cookiejar.New(nil)
+	home, _ := url.Parse("https://www.bilibili.com/")
+	jar.SetCookies(home, []*http.Cookie{
+		{Name: "buvid3", Value: "b3", Path: "/", Domain: ".bilibili.com"},
+		{Name: "buvid4", Value: "b4", Path: "/", Domain: ".bilibili.com"},
+	})
+	cl := srv.Client()
+	cl.Jar = jar
+
+	u, _ := url.Parse("https://www.bilibili.com/video/BV1uPCvzzEGC/")
+	m, err := extractBilibili(context.Background(), &Context{Client: cl}, u)
+	if err != nil {
+		t.Fatalf("extractBilibili failed: %v", err)
+	}
+	if tryLookCalls != 1 {
+		t.Fatalf("try_look calls = %d, want 1", tryLookCalls)
+	}
+	maxH := 0
+	hasAudio := false
+	for _, f := range m.Formats {
+		if f.HasVideo() && f.Height > maxH {
+			maxH = f.Height
+		}
+		if f.HasAudio() {
+			hasAudio = true
+		}
+	}
+	if maxH != 822 || !hasAudio {
+		t.Fatalf("unexpected formats after try_look upgrade: maxH=%d hasAudio=%v formats=%+v", maxH, hasAudio, m.Formats)
+	}
+
+	// When wbi/playurl already returns qn>=80, try_look should not be called.
+	wbiReturns80 = true
+	if _, err := extractBilibili(context.Background(), &Context{Client: cl}, u); err != nil {
+		t.Fatalf("extractBilibili (qn=80) failed: %v", err)
+	}
+	if tryLookCalls != 1 {
+		t.Fatalf("try_look called redundantly: calls=%d, want 1", tryLookCalls)
 	}
 }
 
